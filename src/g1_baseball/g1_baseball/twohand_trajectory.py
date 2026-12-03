@@ -138,32 +138,32 @@ class TrajectoryNode(Node):
             0.000000,
 
             # Right arm
-            -11.873518,
-            4.994270,
-            31.499562,
-            -18.347043,
-            2.354603,
-            30.467322,
-            -36.271906, 
+            -5.671858,    
+            -8.240805,   
+            17.358026,  
+            -29.334768,    
+            11.225728,
+            31.608298, 
+            -24.248279,  
 
             # Left arm
-            -6.874587,
-            -4.994270,
-            -31.219416,
-            10.216479,
-            0.726694,
-            -2.042863,
-            33.493600,  
+            -18.361127,    
+            -21.015172,   
+            -34.339709,  
+            36.959159,
+            5.902497,
+            -10.934463, 
+            45.202838,    
         ]))
 
-        # Intermediate pose between gripping bat and loading
-        self.waistindex = np.array([
-            self.jointindex['waist_yaw_joint'],
-            self.jointindex['waist_roll_joint'],
-            self.jointindex['waist_pitch_joint'],
-        ])
-        self.qgrip = self.qready.copy()
-        self.qgrip[self.waistindex] = self.q0[self.waistindex]
+        # # Intermediate pose between gripping bat and loading
+        # self.waistindex = np.array([
+        #     self.jointindex['waist_yaw_joint'],
+        #     self.jointindex['waist_roll_joint'],
+        #     self.jointindex['waist_pitch_joint'],
+        # ])
+        # self.qgrip = self.qready.copy()
+        # self.qgrip[self.waistindex] = self.q0[self.waistindex]
 
         # Compute the matched starting pose for the Cartesian swing.
         self.qa_ready = self.qready[self.activeindex].copy()
@@ -181,9 +181,7 @@ class TrajectoryNode(Node):
 
 
         # Phase durations.
-        self.Tgrip = 4.0
-        self.Tload = 3.0
-        self.Tready = self.Tgrip + self.Tload
+        self.Tready = 4.0
         self.Tcontact = 3.0
         self.Tfollow = 2.0
         self.Thold = 1.0
@@ -259,7 +257,7 @@ class TrajectoryNode(Node):
             self.qmax[i] = float(limit.get('upper'))
 
         # Ensure all joints are within limits
-        for q in (self.q0, self.qgrip, self.qready):
+        for q in (self.q0, self.qready):
             if np.any(q < self.qmin) or np.any(q > self.qmax):
                 raise ValueError("Initial or ready pose exceeds joint limits")
 
@@ -373,12 +371,7 @@ class TrajectoryNode(Node):
         if self.t < t1:
             # JOINT MOTION:
             # Move from the initial configuration to the ready pose.
-            if self.t < self.Tgrip: 
-                # Grip bat with both hands
-                qc, qcdot = goto5(self.t, self.Tgrip, self.q0, self.qgrip)
-            else: 
-                # Load
-                qc, qcdot = goto5(self.t - self.Tgrip, self.Tload, self.qgrip, self.qready)
+            qc, qcdot = goto5(self.t, self.Tready, self.q0, self.qready)
 
 
         # In case we want a pause 
