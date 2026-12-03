@@ -173,6 +173,14 @@ class TrajectoryNode(Node):
         self.pstart = pR.copy()
         self.Rstart = RR.copy()
 
+        self.plane_tilt = np.radians(10.0)
+        self.swing_normal = self.Rstart @ Rotx(self.plane_tilt) @ np.array([0.0, 0.0, 1.0])
+        self.swing_normal /= np.linalg.norm(self.swing_normal)
+
+        self.beta_contact = pi/2 + self.plane_tilt
+        self.beta_finish = self.beta_contact + np.radians(10.0)
+        self.betadot_contact = np.radians(10.0)
+
         # Grip Debugger
         # grip_error = np.linalg.norm(pL - (pR + RR @ self.left_offset))
         # rotation_error = np.linalg.norm(eR(RR, RL))
@@ -187,7 +195,6 @@ class TrajectoryNode(Node):
         self.Thold = 1.0
 
         # Swing should become flat 80% of the way to contact position
-        self.Tflatten = 0.80 * self.Tcontact
         self.flatten_angle = pi/2   
 
         # Sweep angles to choose initial endpoint pose
@@ -206,23 +213,35 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.378, -0.441, 0.204])# center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
-        self.pfinish = center + Rotz(self.theta_finish) @ radius
+        self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+
+        # Center on the tilted rotation axis at the contact point's height along that axis
+        center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
+        radius_contact = self.pcontact - center
+        radius_length = np.linalg.norm(radius_contact)
+
+        if radius_length < 1e-6:
+            raise ValueError("Contact point is too close to the swing axis")
+
+        # Contact velocity tangent to the tilted reference arc.
+        direction = np.cross(self.swing_normal, radius_contact)
+        direction /= np.linalg.norm(direction)
 
         self.contact_speed = 0.15
+        self.vcontact = self.contact_speed * direction    # CHANGEABLE PARAMETER
 
-        # Direction should be tangent to horizontal reference arc
-        direction = np.cross(np.array([0, 0, 1]), self.pcontact - center)
-        direction_norm = np.linalg.norm(direction)
+        self.pfinish = center + Rotn(self.swing_normal, self.theta_finish - self.theta_contact) @ radius_contact
 
-        # Check for 0 radius
-        if direction_norm < 1e-6: 
-            raise ValueError("Can't define contact direction with 0 radius")
+        # # Direction should be tangent to horizontal reference arc
+        # direction = np.cross(np.array([0, 0, 1]), self.pcontact - center)
+        # direction_norm = np.linalg.norm(direction)
 
-        self.vcontact = self.contact_speed * direction / direction_norm     # CHANGEABLE PARAMETER
+        # # Check for 0 radius
+        # if direction_norm < 1e-6: 
+        #     raise ValueError("Can't define contact direction with 0 radius")
 
         # orientation sweep velocity at contact
-        self.omega_contact = self.contact_speed / np.linalg.norm(radius)
+        self.omega_contact = self.contact_speed / radius_length
 
 
         # IK parameters.
@@ -389,6 +408,8 @@ class TrajectoryNode(Node):
                 pd, vd = spline5(t, self.Tcontact, self.pstart, self.pcontact, np.zeros(3), self.vcontact, np.zeros(3), np.zeros(3))
                 theta, thetadot = spline5(t, self.Tcontact, 0.0, self.theta_contact, 0.0, self.omega_contact, 0.0, 0.0)
 
+                beta, betadot = spline5(t, self.Tcontact, 0.0, self.beta_contact, 0.0, self.betadot_contact, 0.0, 0.0)
+
             else: 
                 # Phase 3 (contact --> follow through)
                 tfollow = t - self.Tcontact
@@ -396,21 +417,16 @@ class TrajectoryNode(Node):
                 pd, vd = spline5(tfollow, self.Tfollow, self.pcontact, self.pfinish, self.vcontact, np.zeros(3), np.zeros(3), np.zeros(3))
                 theta, thetadot = spline5(tfollow, self.Tfollow, self.theta_contact, self.theta_finish, self.omega_contact, 0.0, 0.0, 0.0)
 
+                beta, betadot = spline5(tfollow, self.Tfollow, self.beta_contact, self.beta_finish, self.betadot_contact, 0.0, 0.0, 0.0)
+
             theta = float(theta)
             thetadot = float(thetadot)
-
-            # Lower bat during beginning of forward swing
-            if t < self.Tflatten: 
-                beta, betadot = goto5(t, self.Tflatten, 0.0, self.flatten_angle)
-            else: 
-                beta = self.flatten_angle
-                betadot = 0.0
 
             beta = float(beta)
             betadot = float(betadot)
 
-            Rd = Rotz(theta) @ self.Rstart @ Rotx(beta)
-            wd = np.array([0.0, 0.0, thetadot]) + betadot * (Rotz(theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
+            Rd = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
+            wd = thetadot * self.swing_normal + betadot * (Rotn(self.swing_normal, theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
 
             # Left grip relative to right
             offset = Rd @ self.left_offset
