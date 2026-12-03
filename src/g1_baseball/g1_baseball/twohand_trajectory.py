@@ -178,8 +178,8 @@ class TrajectoryNode(Node):
         self.swing_normal /= np.linalg.norm(self.swing_normal)
 
         self.beta_contact = pi/2 + self.plane_tilt
-        self.beta_finish = self.beta_contact + np.radians(10.0)
-        self.betadot_contact = np.radians(10.0)
+        self.beta_finish = self.beta_contact + np.radians(5.0)
+        self.betadot_contact = np.radians(5.0)
 
         # Grip Debugger
         # grip_error = np.linalg.norm(pL - (pR + RR @ self.left_offset))
@@ -243,6 +243,17 @@ class TrajectoryNode(Node):
         # orientation sweep velocity at contact
         self.omega_contact = self.contact_speed / radius_length
 
+        # Grip position at the upright ready pose.
+        self.hstart = (self.pstart - self.Rstart @ self.bat_offset)
+        Rturn_contact = Rotn(self.swing_normal, self.theta_contact)
+        Rcontact = (Rturn_contact @ self.Rstart @ Rotx(self.beta_contact))
+        wcontact = (self.omega_contact * self.swing_normal + self.betadot_contact * (Rturn_contact @ self.Rstart @ np.array([1.0, 0.0, 0.0])))
+        contact_offset = Rcontact @ self.bat_offset
+        self.hcontact = self.pcontact - contact_offset
+        self.vhcontact = (self.vcontact - np.cross(wcontact, contact_offset))
+        Rfinish = (Rotn(self.swing_normal, self.theta_finish) @ self.Rstart @ Rotx(self.beta_finish))
+        self.hfinish = (self.pfinish - Rfinish @ self.bat_offset)
+
 
         # IK parameters.
         self.lam = 20.0
@@ -258,6 +269,9 @@ class TrajectoryNode(Node):
         self.joint_cost = np.array(
             [1.0, 100.0, 100.0] + [1.0] * 14
         )
+
+        self.joint_cost[self.activenames.index('left_wrist_pitch_joint')] = 5.0 # discourage left wrist pitch
+
         
         self.mobility = np.diag (1.0 / self.joint_cost)
 
@@ -405,7 +419,7 @@ class TrajectoryNode(Node):
 
             if t < self.Tcontact: 
                 # Phase 2 (ready --> contact)
-                pd, vd = spline5(t, self.Tcontact, self.pstart, self.pcontact, np.zeros(3), self.vcontact, np.zeros(3), np.zeros(3))
+                hd, hdot = spline5(t, self.Tcontact, self.hstart, self.hcontact, np.zeros(3), self.vhcontact, np.zeros(3), np.zeros(3))
                 theta, thetadot = spline5(t, self.Tcontact, 0.0, self.theta_contact, 0.0, self.omega_contact, 0.0, 0.0)
 
                 beta, betadot = spline5(t, self.Tcontact, 0.0, self.beta_contact, 0.0, self.betadot_contact, 0.0, 0.0)
@@ -414,7 +428,7 @@ class TrajectoryNode(Node):
                 # Phase 3 (contact --> follow through)
                 tfollow = t - self.Tcontact
 
-                pd, vd = spline5(tfollow, self.Tfollow, self.pcontact, self.pfinish, self.vcontact, np.zeros(3), np.zeros(3), np.zeros(3))
+                hd, hdot = spline5(tfollow, self.Tfollow, self.hcontact, self.hfinish, self.vhcontact, np.zeros(3), np.zeros(3), np.zeros(3))
                 theta, thetadot = spline5(tfollow, self.Tfollow, self.theta_contact, self.theta_finish, self.omega_contact, 0.0, 0.0, 0.0)
 
                 beta, betadot = spline5(tfollow, self.Tfollow, self.beta_contact, self.beta_finish, self.betadot_contact, 0.0, 0.0, 0.0)
@@ -424,6 +438,10 @@ class TrajectoryNode(Node):
 
             beta = float(beta)
             betadot = float(betadot)
+
+            barrel_offset = Rd @ self.bat_offset
+            pd = hd + barrel_offset
+            vd = hdot + np.cross(wd, barrel_offset)
 
             Rd = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
             wd = thetadot * self.swing_normal + betadot * (Rotn(self.swing_normal, theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
