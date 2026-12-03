@@ -197,7 +197,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.392, -0.52, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
@@ -443,44 +443,6 @@ class TrajectoryNode(Node):
 
                 beta, betadot = spline5(tfollow, self.Tfollow, self.beta_contact, self.beta_finish, self.betadot_contact, 0.0, 0.0, 0.0)
 
-            # ------ Debugger for checking if desired contact point + velo hit (delete afterwards) -----------
-            if not self.contact_checked and t >= self.Tcontact:
-                self.contact_checked = True
-
-                # pR and JR were evaluated at the current configuration.
-                pactual = pR
-                vactual = JR[:3, :] @ qadot
-
-                position_error = np.linalg.norm(pactual - self.pcontact)
-
-                velocity_error = np.linalg.norm(vactual - self.vcontact)
-
-                time_error = t - self.Tcontact
-
-                success = (
-                    np.isfinite(position_error)
-                    and np.isfinite(velocity_error)
-                    and abs(time_error) <= 1.5 * self.dt
-                    and position_error <= self.contact_position_tolerance
-                    and velocity_error <= self.contact_velocity_tolerance
-                )
-
-                result = "SUCCESS" if success else "FAILURE"
-
-                self.get_logger().info(
-                    f"CONTACT {result}: "
-                    f"position error={1000*position_error:.2f} mm, "
-                    f"velocity error={velocity_error:.4f} m/s, "
-                    f"time offset={1000*time_error:.2f} ms"
-                )
-
-                self.get_logger().info(
-                    "Actual contact velocity: "
-                    + np.array2string(vactual, precision=4)
-                    + " | Desired: "
-                    + np.array2string(self.vcontact, precision=4)
-                )
-
             theta = float(theta)
             thetadot = float(thetadot)
 
@@ -538,6 +500,44 @@ class TrajectoryNode(Node):
             N = np.eye(len(self.activenames)) - Jplus @ Jbar
 
             qadot = qadot_primary + N @ qdot_secondary
+            
+            # ------ Debugger for checking if desired contact point + velo hit (delete afterwards) -----------
+            if not self.contact_checked and t >= self.Tcontact:
+                self.contact_checked = True
+
+                # pR and JR were evaluated at the current configuration.
+                pactual = pR
+                vactual = JR[:3, :] @ qadot
+
+                position_error = np.linalg.norm(pactual - self.pcontact)
+
+                velocity_error = np.linalg.norm(vactual - self.vcontact)
+
+                time_error = t - self.Tcontact
+
+                success = (
+                    np.isfinite(position_error)
+                    and np.isfinite(velocity_error)
+                    and abs(time_error) <= 1.5 * self.dt
+                    and position_error <= self.contact_position_tolerance
+                    and velocity_error <= self.contact_velocity_tolerance
+                )
+
+                result = "SUCCESS" if success else "FAILURE"
+
+                self.get_logger().info(
+                    f"CONTACT {result}: "
+                    f"position error={1000*position_error:.2f} mm, "
+                    f"velocity error={velocity_error:.4f} m/s, "
+                    f"time offset={1000*time_error:.2f} ms"
+                )
+
+                self.get_logger().info(
+                    "Actual contact velocity: "
+                    + np.array2string(vactual, precision=4)
+                    + " | Desired: "
+                    + np.array2string(self.vcontact, precision=4)
+                )
 
             # For only primary task
             # qadot = Jdamp @ xrbar
