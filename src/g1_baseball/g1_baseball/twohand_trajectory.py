@@ -204,14 +204,14 @@ class TrajectoryNode(Node):
         pflat = hflat + Rflat @ self.bat_offset
 
         # Center of the horizontal swing arc
-        center = np.array([0.0, 0.0, self.pflat[2]])
+        center = np.array([0.0, 0.0, pflat[2]])
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.378, -0.441, 0.204])# center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
         self.pfinish = center + Rotz(self.theta_finish) @ radius
 
-        self.contact_speed = 0.20
+        self.contact_speed = 0.15
 
         # Direction should be tangent to horizontal reference arc
         direction = np.cross(np.array([0, 0, 1]), self.pcontact - center)
