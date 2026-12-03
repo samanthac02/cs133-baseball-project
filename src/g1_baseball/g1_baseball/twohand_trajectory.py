@@ -138,22 +138,22 @@ class TrajectoryNode(Node):
             0.000000,
 
             # Right arm
-            -14.175005,  
-            9.994270,   
-            45.078037,  
-            23.156242,   
-            101.012233,  
-            -48.929486,   
-            10.483471,    
+            -11.873518,
+            4.994270,
+            31.499562,
+            -18.347043,
+            2.354603,
+            30.467322,
+            -36.271906, 
 
             # Left arm
-            -0.655772,  
-            -2.636739, 
-            -22.975933, 
-            -7.694141,    
-            96.101212, 
-            22.539381,    
-            -10.069480,    
+            -6.874587,
+            -4.994270,
+            -31.219416,
+            10.216479,
+            0.726694,
+            -2.042863,
+            33.493600,  
         ]))
 
         # Intermediate pose between gripping bat and loading
@@ -185,16 +185,27 @@ class TrajectoryNode(Node):
         self.Tload = 3.0
         self.Tready = self.Tgrip + self.Tload
         self.Tcontact = 3.0
-        self.Tfollow = 3.0
+        self.Tfollow = 2.0
         self.Thold = 1.0
 
+        # Swing should become flat 80% of the way to contact position
+        self.Tflatten = 0.80 * self.Tcontact
+        self.flatten_angle = pi/2   
+
         # Sweep angles to choose initial endpoint pose
-        self.theta_contact = np.radians(70.0)
+        self.theta_contact = np.radians(40.0)
         self.theta_finish = np.radians(150.0)
 
+        self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
+
+        Rflat = self.Rstart @ Rotx(self.flatten_angle)
+        hstart = self.pstart - self.Rstart @ self.bat_offset
+        hflat = hstart + np.array([0.0, 0.0, -0.07])
+        pflat = hflat + Rflat @ self.bat_offset
+
         # Center of the horizontal swing arc
-        center = np.array([0.0, 0.0, self.pstart[2]])
-        radius = self.pstart - center
+        center = np.array([0.0, 0.0, self.pflat[2]])
+        radius = pflat - center
 
         # initial contact and finish positions
         self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
@@ -367,7 +378,7 @@ class TrajectoryNode(Node):
                 qc, qcdot = goto5(self.t, self.Tgrip, self.q0, self.qgrip)
             else: 
                 # Load
-                qc, qcdot = goto5(self.t, self.Tready, self.qgrip, self.qready)
+                qc, qcdot = goto5(self.t - self.Tgrip, self.Tload, self.qgrip, self.qready)
 
 
         # In case we want a pause 
@@ -395,8 +406,18 @@ class TrajectoryNode(Node):
             theta = float(theta)
             thetadot = float(thetadot)
 
-            Rd = Rotz(theta) @ self.Rstart
-            wd = np.array([0.0, 0.0, thetadot])
+            # Lower bat during beginning of forward swing
+            if t < self.Tflatten: 
+                beta, betadot = goto5(t, self.Tflatten, 0.0, self.flatten_angle)
+            else: 
+                beta = self.flatten_angle
+                betadot = 0.0
+
+            beta = float(beta)
+            betadot = float(betadot)
+
+            Rd = Rotz(theta) @ self.Rstart @ Rotx(beta)
+            wd = np.array([0.0, 0.0, thetadot]) + betadot * (Rotz(theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
 
             # Left grip relative to right
             offset = Rd @ self.left_offset
