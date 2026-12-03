@@ -156,15 +156,6 @@ class TrajectoryNode(Node):
             45.202838,    
         ]))
 
-        # # Intermediate pose between gripping bat and loading
-        # self.waistindex = np.array([
-        #     self.jointindex['waist_yaw_joint'],
-        #     self.jointindex['waist_roll_joint'],
-        #     self.jointindex['waist_pitch_joint'],
-        # ])
-        # self.qgrip = self.qready.copy()
-        # self.qgrip[self.waistindex] = self.q0[self.waistindex]
-
         # Compute the matched starting pose for the Cartesian swing.
         self.qa_ready = self.qready[self.activeindex].copy()
 
@@ -181,13 +172,6 @@ class TrajectoryNode(Node):
         self.beta_finish = self.beta_contact + np.radians(5.0)
         self.betadot_contact = np.radians(5.0)
 
-        # Grip Debugger
-        # grip_error = np.linalg.norm(pL - (pR + RR @ self.left_offset))
-        # rotation_error = np.linalg.norm(eR(RR, RL))
-        # if grip_error > 0.002 or rotation_error > 0.01:
-            # raise ValueError('Something wrong with grip - check URDF and start pose')
-
-
         # Phase durations.
         self.Tready = 4.0
         self.Tcontact = 3.0
@@ -199,7 +183,7 @@ class TrajectoryNode(Node):
 
         # Sweep angles to choose initial endpoint pose
         self.theta_contact = np.radians(40.0)
-        self.theta_finish = np.radians(150.0)
+        self.theta_finish = np.radians(70.0)
 
         self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
 
@@ -213,7 +197,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.392, -0.52, 0.04])#center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
@@ -232,14 +216,6 @@ class TrajectoryNode(Node):
 
         self.pfinish = center + Rotn(self.swing_normal, self.theta_finish - self.theta_contact) @ radius_contact
 
-        # # Direction should be tangent to horizontal reference arc
-        # direction = np.cross(np.array([0, 0, 1]), self.pcontact - center)
-        # direction_norm = np.linalg.norm(direction)
-
-        # # Check for 0 radius
-        # if direction_norm < 1e-6: 
-        #     raise ValueError("Can't define contact direction with 0 radius")
-
         # orientation sweep velocity at contact
         self.omega_contact = self.contact_speed / radius_length
 
@@ -254,7 +230,6 @@ class TrajectoryNode(Node):
         Rfinish = (Rotn(self.swing_normal, self.theta_finish) @ self.Rstart @ Rotx(self.beta_finish))
         self.hfinish = (self.pfinish - Rfinish @ self.bat_offset)
 
-
         # IK parameters.
         self.lam = 20.0
         self.gamma = 0.02
@@ -262,7 +237,6 @@ class TrajectoryNode(Node):
         self.Wtask = np.diag( 
             [2.5, 2.5, 2.5, 1.0, 1.0, 1.0] + [7.5, 7.5, 7.5, 3.0, 3.0, 3.0]  # CHECK
             )
-
 
         # Joint velocity costs (follows same order as active joints): 
         # Want to discourage leaning and bending and prefer arm motion 
@@ -288,6 +262,22 @@ class TrajectoryNode(Node):
 
             self.qmin[i] = float(limit.get('lower'))
             self.qmax[i] = float(limit.get('upper'))
+
+        # ---- Secondary task - keeps all joint angles centered --------------
+        qmin_active = self.qmin[self.activeindex]
+        qmax_active = self.qmax[self.activeindex]
+
+        # Ideal upper and lower bounds for joint angles
+        preferred_lower = np.radians(-90.0)
+        preferred_upper = np.radians(90.0)
+
+        margin = np.radians(2.0)
+        self.qpreferred_min = np.maximum(qmin_active + margin, preferred_lower)
+        self.qpreferred_max = np.min(qmax_active - margin, preferred_upper)
+
+        self.qcenter = 0.5 * (self.qpreferred_min + self.qpreferred_max)
+        self.lam_secondary = 0.5
+        # --------------------------------------------------------------------
 
         # Ensure all joints are within limits
         for q in (self.q0, self.qready):
@@ -482,31 +472,16 @@ class TrajectoryNode(Node):
 
             Jdamp = np.linalg.solve(A, Jbar @ self.mobility).T
 
-            # SEE BELOW FOR WHEN WE NEED SECONDARY TASKS
-            # # Secondary joint preferences.
-            # qpreferred = self.qa_ready.copy()
-            # vpreferred = np.zeros(10)
+            # Secondary joint preferences.
+            qadot_primary = Jdamp @ xrbar
+            qdot_secondary = self.lam_secondary * (self.qcenter - qa)
+            Jplus = np.linalg.pinv(Jbar)
+            N = np.eye(len(self.activenames)) - Jplus @ Jbar
 
-            # # Encourage the waist to rotate throughout the swing.
-            # qpreferred[0] += theta
-            # vpreferred[0] = thetadot
+            qadot = qadot_primary + N @ qdot_secondary
 
-            # # Move wrist yaw slightly away from its lower limit 
-            # fraction = theta / self.theta_finish
-            # fractiondot = thetadot / self.theta_finish
-
-            # # Encourage late motion of the wrist-roll joint.
-            # qpreferred[9] += self.wrist_yaw_relief * fraction
-            # vpreferred[9] = self.wrist_yaw_relief * fractiondot
-
-            # qdot_secondary = vpreferred + self.lam_secondary * (qpreferred - qa)
-
-            # N = np.eye(10) - Jdamp @ Jbar
-
-            # qadot = Jdamp @ xrbar + N @ qdot_secondary
-
-
-            qadot = Jdamp @ xrbar
+            # For only primary task
+            # qadot = Jdamp @ xrbar
 
             # Integrate the active joints.
             qc = self.qc.copy()
@@ -528,17 +503,49 @@ class TrajectoryNode(Node):
         qc[self.sliderindex] = self.contact_distance
         qcdot[self.sliderindex] = 0.0
 
-        # Make sure commanded config is valid - catches edge cases
+        # Check positions, velocities, and physical joint limits.
 
-        if not np.all(np.isfinite(qc)) or np.any(qc < self.qmin) or np.any(qc > self.qmax):
-            self.get_logger().error(
-                "Stopping: trajectory exceeded a joint limit "
-                "or produced a nonfinite command."
-            )
+        ## DEBUGGER (delete afterwards) ####
+        invalid = (~np.isfinite(qc) | ~np.isfinite(qcdot) | (qc < self.qmin) | (qc > self.qmax))
+
+        if np.any(invalid):
+            self.get_logger().error(f"Invalid joint command at trajectory time {self.t:.3f} s")
+
+            for i in np.flatnonzero(invalid):
+                name = self.jointnames[i]
+
+                # The virtual slider uses meters; robot joints use radians.
+                if i == self.sliderindex:
+                    previous = self.qc[i]
+                    command = qc[i]
+                    velocity = qcdot[i]
+                    lower = self.qmin[i]
+                    upper = self.qmax[i]
+
+                    unit = "m"
+                    velocity_unit = "m/s"
+
+                else:
+                    previous = np.degrees(self.qc[i])
+                    command = np.degrees(qc[i])
+                    velocity = np.degrees(qcdot[i])
+                    lower = np.degrees(self.qmin[i])
+                    upper = np.degrees(self.qmax[i])
+
+                    unit = "deg"
+                    velocity_unit = "deg/s"
+
+                self.get_logger().error(
+                    f"{name}: "
+                    f"previous={previous:.3f} {unit}, "
+                    f"command={command:.3f} {unit}, "
+                    f"limits=[{lower:.3f}, {upper:.3f}] {unit}, "
+                    f"velocity={velocity:.3f} {velocity_unit}"
+                )
 
             if not self.future.done():
-                self.future.set_result("Invalid joint command")
-            return
+                self.f
+            #######
 
         self.qc = qc.copy()
 
