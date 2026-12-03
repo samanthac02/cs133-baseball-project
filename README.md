@@ -31,11 +31,11 @@ ros2 launch g1_baseball display.launch.py
 ### One handed swing
 
 ```sh
-ros2 launch g1_baseball trajectory
+ros2 run g1_baseball trajectory
 ```
 
 ### Two handed swing
 
 ```sh
-ros2 launch g1_baseball twohand_trajectory
+ros2 run g1_baseball twohand_trajectory
 ```
