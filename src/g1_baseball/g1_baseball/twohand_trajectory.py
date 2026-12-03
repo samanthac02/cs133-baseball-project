@@ -183,7 +183,7 @@ class TrajectoryNode(Node):
 
         # Sweep angles to choose initial endpoint pose
         self.theta_contact = np.radians(40.0)
-        self.theta_finish = np.radians(70.0)
+        self.theta_finish = np.radians(120.0)
 
         self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
 
@@ -273,9 +273,15 @@ class TrajectoryNode(Node):
 
         margin = np.radians(2.0)
         self.qpreferred_min = np.maximum(qmin_active + margin, preferred_lower)
-        self.qpreferred_max = np.min(qmax_active - margin, preferred_upper)
+        self.qpreferred_max = np.minimum(qmax_active - margin, preferred_upper)
+        
+        # Waist roll: prefer +/- 15 degrees
+        i = self.activenames.index('waist_roll_joint')
+        self.qpreferred_min[i] = max(self.qpreferred_min[i], np.radians(-15.0))
+        self.qpreferred_max[i] = min(self.qpreferred_max[i], np.radians(15.0))
 
         self.qcenter = 0.5 * (self.qpreferred_min + self.qpreferred_max)
+        self.qhalfwidth = 0.5 * (self.qpreferred_max - self.qpreferred_min)
         self.lam_secondary = 0.5
         # --------------------------------------------------------------------
 
@@ -474,7 +480,8 @@ class TrajectoryNode(Node):
 
             # Secondary joint preferences.
             qadot_primary = Jdamp @ xrbar
-            qdot_secondary = self.lam_secondary * (self.qcenter - qa)
+            reference_range = np.radians(90.0) 	# Narrower preferred ranges produce stronger centering
+            qdot_secondary = self.lam_secondary * (reference_range / self.qhalfwidth)**2 * (self.qcenter - qa)
             Jplus = np.linalg.pinv(Jbar)
             N = np.eye(len(self.activenames)) - Jplus @ Jbar
 
