@@ -213,7 +213,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.392, -0.52, 0.04])#center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
@@ -439,12 +439,12 @@ class TrajectoryNode(Node):
             beta = float(beta)
             betadot = float(betadot)
 
+            Rd = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
+            wd = thetadot * self.swing_normal + betadot * (Rotn(self.swing_normal, theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
+            
             barrel_offset = Rd @ self.bat_offset
             pd = hd + barrel_offset
             vd = hdot + np.cross(wd, barrel_offset)
-
-            Rd = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
-            wd = thetadot * self.swing_normal + betadot * (Rotn(self.swing_normal, theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
 
             # Left grip relative to right
             offset = Rd @ self.left_offset
