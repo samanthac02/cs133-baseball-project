@@ -37,11 +37,17 @@ Visualization Manager:
       Distance: 2.5
       Pitch: 0.3
       Yaw: 0.8
-      Target Frame: <Fixed Frame>
+      Target Frame: pelvis
       Focal Point:
         X: 0
         Y: 0
         Z: 0
+      
+  Tools: 
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
 
 Window Geometry:
   Width: 1200

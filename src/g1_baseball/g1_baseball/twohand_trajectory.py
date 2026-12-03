@@ -274,15 +274,23 @@ class TrajectoryNode(Node):
         margin = np.radians(2.0)
         self.qpreferred_min = np.maximum(qmin_active + margin, preferred_lower)
         self.qpreferred_max = np.minimum(qmax_active - margin, preferred_upper)
-        
-        # Waist roll: prefer +/- 15 degrees
-        i = self.activenames.index('waist_roll_joint')
-        self.qpreferred_min[i] = max(self.qpreferred_min[i], np.radians(-15.0))
-        self.qpreferred_max[i] = min(self.qpreferred_max[i], np.radians(15.0))
+
+        # Per-joint preferred ranges for secondary task 
+        preferred_ranges = {
+            'waist_roll_joint':           (-15.0, 15.0),
+            'right_shoulder_pitch_joint': (-30.0, 30.0),
+            'right_shoulder_roll_joint':  (-10.0, 10.0),
+            'right_shoulder_yaw_joint':   (-30.0, 30.0),
+        }
+
+        for name, (lower, upper) in preferred_ranges.items():
+            i = self.activenames.index(name)
+            self.qpreferred_min[i] = max(self.qpreferred_min[i], np.radians(lower))
+            self.qpreferred_max[i] = min(self.qpreferred_max[i], np.radians(upper))
 
         self.qcenter = 0.5 * (self.qpreferred_min + self.qpreferred_max)
         self.qhalfwidth = 0.5 * (self.qpreferred_max - self.qpreferred_min)
-        self.lam_secondary = 0.5
+        self.lam_secondary = 0.3
         # --------------------------------------------------------------------
 
         # Ensure all joints are within limits
@@ -292,6 +300,12 @@ class TrajectoryNode(Node):
 
 
         self.qfinish = None
+
+        # Debugger for checking if desired contact point + velo hit (delete afterwards)
+        self.contact_checked = False
+        self.contact_position_tolerance = 0.01    # 1 cm
+        self.contact_velocity_tolerance = 0.02    # 0.02 m/s
+        
 
         # log info about chosen contact point and velo
         self.get_logger().info(
@@ -429,6 +443,44 @@ class TrajectoryNode(Node):
 
                 beta, betadot = spline5(tfollow, self.Tfollow, self.beta_contact, self.beta_finish, self.betadot_contact, 0.0, 0.0, 0.0)
 
+            # ------ Debugger for checking if desired contact point + velo hit (delete afterwards) -----------
+            if not self.contact_checked and t >= self.Tcontact:
+                self.contact_checked = True
+
+                # pR and JR were evaluated at the current configuration.
+                pactual = pR
+                vactual = JR[:3, :] @ qadot
+
+                position_error = np.linalg.norm(pactual - self.pcontact)
+
+                velocity_error = np.linalg.norm(vactual - self.vcontact)
+
+                time_error = t - self.Tcontact
+
+                success = (
+                    np.isfinite(position_error)
+                    and np.isfinite(velocity_error)
+                    and abs(time_error) <= 1.5 * self.dt
+                    and position_error <= self.contact_position_tolerance
+                    and velocity_error <= self.contact_velocity_tolerance
+                )
+
+                result = "SUCCESS" if success else "FAILURE"
+
+                self.get_logger().info(
+                    f"CONTACT {result}: "
+                    f"position error={1000*position_error:.2f} mm, "
+                    f"velocity error={velocity_error:.4f} m/s, "
+                    f"time offset={1000*time_error:.2f} ms"
+                )
+
+                self.get_logger().info(
+                    "Actual contact velocity: "
+                    + np.array2string(vactual, precision=4)
+                    + " | Desired: "
+                    + np.array2string(self.vcontact, precision=4)
+                )
+
             theta = float(theta)
             thetadot = float(thetadot)
 
@@ -516,6 +568,10 @@ class TrajectoryNode(Node):
         invalid = (~np.isfinite(qc) | ~np.isfinite(qcdot) | (qc < self.qmin) | (qc > self.qmax))
 
         if np.any(invalid):
+            if not self.contact_checked:
+                self.contact_checked = True
+                self.get_logger().error("CONTACT FAILURE: trajectory stopped before contact.")
+
             self.get_logger().error(f"Invalid joint command at trajectory time {self.t:.3f} s")
 
             for i in np.flatnonzero(invalid):
