@@ -261,6 +261,10 @@ class TrajectoryNode(Node):
         self.lam = 20.0
         self.gamma = 0.01
 
+        # Joint-driven motion after the existing extension phase
+        self.joint_wrap_initialized = False
+        self.lam_joint_wrap = 2.0
+
         # Low priority orientation task
         self.use_posture = True
         self.lam_orientation = 2.0
