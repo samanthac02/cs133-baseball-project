@@ -412,6 +412,11 @@ class TrajectoryNode(Node):
         self.get_logger().info(f'Grip error={1000*np.linalg.norm(grip_error):.2f} mm, relative orientation error={np.degrees(angle_error):.2f} deg')
         self.get_logger().info('Actual velocity: ' + np.array2string(vactual, precision=4))
         self.get_logger().info('Desired velocity: ' + np.array2string(self.vcontact, precision=4))
+
+    def skew(self, v):
+        x, y, z = v
+        return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+
     
     def stop(self, reason):
         '''
@@ -487,7 +492,7 @@ class TrajectoryNode(Node):
             # INVERSE KINEMATICS
             
             # The grip target moves when the right arm moves
-            Jgrip = JL[:3] - JR[:3] + np.cross(offset, JR[3:])
+            Jgrip = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]
             Jrelative = JL[3:] - JR[3:]
 
             J = np.vstack((JR[:3], Jgrip, Jrelative))
