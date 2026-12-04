@@ -195,62 +195,43 @@ class TrajectoryNode(Node):
         self.use_orientation = True
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
+
+        # Reach desired shaft direction halfway through swing
+        self.Tshaft = 0.5 * self.Tcontact
+
         speed = np.linalg.norm(self.vcontact)
         self.hit_direction = self.vcontact / speed
 
-        # self.Wtask = np.diag( 
-        #     [2.5, 2.5, 2.5, 1.0, 1.0, 1.0] + [7.5, 7.5, 7.5, 3.0, 3.0, 3.0]  # CHECK
-        #     )
+        # Shaft direction in ready pose
+        p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qready[self.activeindex])
+        self.shaft_ready = R_ready[:, 2].copy()
+        up = np.array([0.0, 0.0, 1.0])
+        self.shaft_contact = np.cross(self.hit_direction, up)
 
-        # # Joint velocity costs (follows same order as active joints): 
-        # # Want to discourage leaning and bending and prefer arm motion 
-        # self.joint_cost = np.array(
-        #     [1.0, 100.0, 100.0] + [1.0] * 14
-        # )
+        if np.linalg.norm(self.shaft_contact) < 1e-8:
+            # A vertical hit direction permits any horizontal shaft direction
+            self.shaft_contact = np.array([1.0, 0.0, 0.0])
 
-        # self.joint_cost[self.activenames.index('left_wrist_pitch_joint')] = 5.0 # discourage left wrist pitch
-        # self.joint_cost[self.activenames.index('right_wrist_roll_joint')] = 5.0
-        # self.joint_cost[self.activenames.index('right_wrist_pitch_joint')] = 5.0
+        self.shaft_contact /= np.linalg.norm(self.shaft_contact)
 
-        
-        # self.mobility = np.diag (1.0 / self.joint_cost)
+        # Select the sign that points outward toward the contact region.
+        h_ready = p_ready - R_ready @ np.array([0.0, 0.0, self.contact_distance])
 
-        # ---- Secondary task - keeps all joint angles centered --------------
-        # qmin_active = self.qmin[self.activeindex]
-        # qmax_active = self.qmax[self.activeindex]
+        if self.shaft_contact @ (self.pcontact - h_ready) < 0.0:
+            self.shaft_contact *= -1.0
 
-        # # Ideal upper and lower bounds for joint angles
-        # preferred_lower = np.radians(-90.0)
-        # preferred_upper = np.radians(90.0)
+        # Fixed rotation axis connecting the ready and contact directions
+        axis = np.cross(self.shaft_ready, self.shaft_contact)
+        axis_length = np.linalg.norm(axis)
+        cosine = np.clip(self.shaft_ready @ self.shaft_contact, -1.0, 1.0)
+        self.shaft_angle = np.arctan2(axis_length, cosine)
 
-        # margin = np.radians(2.0)
-        # self.qpreferred_min = np.maximum(qmin_active + margin, preferred_lower)
-        # self.qpreferred_max = np.minimum(qmax_active - margin, preferred_upper)
+        if axis_length > 1e-8:
+            self.shaft_turn_axis = axis / axis_length
+        else:
+            self.shaft_turn_axis = R_ready[:, 0].copy()
 
-        # # Per-joint preferred ranges for secondary task 
-        # preferred_ranges = {
-        #     'waist_roll_joint':           (-15.0, 15.0),
-        #     'right_shoulder_pitch_joint': (-70.0, 70.0),
-        #     'right_shoulder_roll_joint':  (-45.0, 45.0),
-        #     'right_shoulder_yaw_joint':   (-70.0, 70.0),
-
-        #     'right_wrist_roll_joint':     (-25.0, 25.0),
-        #     'right_wrist_pitch_joint':    (-30.0, 30.0),
-        #     'right_wrist_yaw_joint':      (-45.0, 45.0),
-        # }
-
-        # for name, (lower, upper) in preferred_ranges.items():
-        #     i = self.activenames.index(name)
-        #     self.qpreferred_min[i] = max(self.qpreferred_min[i], np.radians(lower))
-        #     self.qpreferred_max[i] = min(self.qpreferred_max[i], np.radians(upper))
-
-        # self.qcenter = 0.5 * (self.qpreferred_min + self.qpreferred_max)
-        # self.qhalfwidth = 0.5 * (self.qpreferred_max - self.qpreferred_min)
-        # self.lam_secondary = 0.3
-        # --------------------------------------------------------------------
-
-        # self.qfinish = None
-
+    
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
         self.contact_checked = False
         self.contact_position_tolerance = 0.01    # 1 cm
@@ -368,47 +349,59 @@ class TrajectoryNode(Node):
         # Remove floating-point overshoot at a bound
         return np.clip(qdot, lower, upper), limited
 
+    def shaft_reference(self, t): 
+        '''
+        Helper function to obtain desired shaft direction and its angular feedforward velocity
+        '''
+        time = np.clip(t, 0.0, self.Tshaft)
+        angle, angledot = goto5(time, self.Tshaft, 0.0, self.shaft_angle)
+
+        direction = Rotn(self.shaft_turn_axis, float(angle)) @ self.shaft_ready
+        angular_velocity = float(angledot) * self.shaft_turn_axis
+
+        return direction, angular_velocity
+
     def add_orientation(self, J, JR, RR, qa, qdot, t):
         '''
-        Helper function to compute orientation correction while preserving existing task velocity
+        Helper function to guide shaft using freedoms left
         '''
+        desired_axis, desired_angular_velocity = self.shaft_reference(t)
+
         bat_axis = RR[:, 2]
-        error = self.hit_direction @ bat_axis
+        error = np.cross(bat_axis, desired_axis)
 
-        Jorientation = np.cross(bat_axis, self.hit_direction) @ JR[3:]
+        angular_reference = desired_angular_velocity + self.lam_orientation * error
 
-        # Activate smoothly during the ready-to-contact motion.
-        ramp, _ = goto5(np.clip(t, 0.0, self.Tcontact), self.Tcontact, 0.0, 1.0)
-        desired_rate = -self.lam_orientation * float(ramp) * error
+        # Control only angular components perpendicular to the actual shaft
+        E = RR[:, :2]
+        Jorientation = E.T @ JR[3:]
+        orientation_rate = E.T @ angular_reference
 
         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
 
-        # Use joints with room to change velocity in either direction
+        # Use joints with remaining velocity freedom.
         free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
 
         if not np.any(free):
             return qdot
 
-        # Null space of the primary task using the available joints
+        # preserve the existing primary task velocity
         Jfree = J[:, free]
         N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
 
-        direction = N @ Jorientation[free]
-        denominator = Jorientation[free] @ direction
+        # Solve the two orientation components within  null space
+        projected = Jorientation[:, free] @ N
+        remaining_rate = orientation_rate - Jorientation @ qdot
 
-        # No useful orientation motion is available in this null space
-        if denominator <= 1e-10:
-            return qdot
-
-        # Account for orientation motion already supplied by the primary task
-        remaining_rate = desired_rate - Jorientation @ qdot
+        A = projected @ projected.T + self.gamma**2 * np.eye(2)
 
         correction = np.zeros(len(qa))
-        correction[free] = direction * remaining_rate / denominator
+        correction[free] = N @ projected.T @ np.linalg.solve(A, remaining_rate)
 
-        # Scale only the correction to respect the remaining joint bounds
+        # Reduce only the orientation correction when approaching a bound
         fraction = 1.0
+
         for i in range(len(qa)):
             if correction[i] > 0.0:
                 fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
@@ -486,6 +479,17 @@ class TrajectoryNode(Node):
         self.get_logger().info(
             f'BAT ORIENTATION {orientation_result}: '
             f'deviation from perpendicular={np.degrees(deviation):.2f} deg'
+        )
+
+        # Check the complete shaft direction, including its selected sign
+        cosine = np.clip(self.shaft_contact @ RR[:, 2], -1.0, 1.0)
+        shaft_error = np.arccos(cosine)
+
+        shaft_result = 'SUCCESS' if shaft_error <= self.orientation_tolerance else 'FAILURE'
+
+        self.get_logger().info(
+            f'SHAFT DIRECTION {shaft_result}: '
+            f'error={np.degrees(shaft_error):.2f} deg'
         )
 
     def skew(self, v):
@@ -708,385 +712,3 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
-
-
-# '''
-# twohand_trajectory.py
-
-# Two-handed contact trajectory.
-
-# Node:    /trajectory
-# Publish: /joint_states    sensor_msgs/JointState
-#          /contact_target  visualization_msgs/Marker
-
-# This publishes a kinematic animation for RViz.
-# '''
-
-# import rclpy
-# import numpy as np
-# import xml.etree.ElementTree as ET
-
-# from asyncio import Future
-# from pathlib import Path
-# from rclpy.node import Node
-# from sensor_msgs.msg import JointState
-# from std_msgs.msg import Header
-# from visualization_msgs.msg import Marker
-# from ament_index_python.packages import get_package_share_directory
-
-# from hw5code.KinematicChain import KinematicChain
-# from utils.TransformHelpers import ep, eR
-# from utils.TrajectoryUtils import goto5, spline5
-
-
-# #
-# # Trajectory Generator Node Class
-# #
-# class TrajectoryNode(Node):
-
-#     # Initialization.
-#     def __init__(self, name, future):
-#         super().__init__(name)
-#         self.future = future
-
-#         ##############################################################
-#         # INITIALIZE YOUR TRAJECTORY DATA!
-
-#         packagepath = Path(get_package_share_directory('g1_baseball'))
-#         self.declare_parameter('urdf_file', str(packagepath / 'urdf' / 'g1_baseball.urdf'))
-#         robot = ET.parse(self.get_parameter('urdf_file').value).getroot()
-
-#         joints = [joint for joint in robot.findall('joint') if joint.get('type') in ('revolute', 'continuous', 'prismatic')]
-#         self.jointnames = [joint.get('name') for joint in joints]
-#         self.N = len(self.jointnames)
-#         self.jointindex = {name: i for i, name in enumerate(self.jointnames)}
-
-#         self.contact_distance = 0.50
-#         self.grip_spacing = 0.08
-#         self.slidername = 'bat_tip_joint'
-#         self.sliderindex = self.jointindex[self.slidername]
-#         self.left_offset = np.array([0.0, 0.0, -self.contact_distance - self.grip_spacing])
-
-#         waistnames = ['waist_yaw_joint', 'waist_roll_joint', 'waist_pitch_joint']
-#         suffixes = ['shoulder_pitch_joint', 'shoulder_roll_joint', 'shoulder_yaw_joint', 'elbow_joint', 'wrist_roll_joint', 'wrist_pitch_joint', 'wrist_yaw_joint']
-#         rightnames = ['right_' + s for s in suffixes]
-#         leftnames = ['left_' + s for s in suffixes]
-
-#         self.activenames = waistnames + rightnames + leftnames
-#         self.activeindex = np.array([self.jointindex[name] for name in self.activenames])
-#         self.rightcolumns = np.arange(10)
-#         self.leftcolumns = np.array([0, 1, 2, 10, 11, 12, 13, 14, 15, 16])
-
-#         self.rightchain = KinematicChain(self, 'pelvis', 'bat_tip', waistnames + rightnames + [self.slidername])
-#         self.leftchain = KinematicChain(self, 'pelvis', 'left_grip', waistnames + leftnames)
-
-#         # Physical position and velocity limits from the URDF.
-#         self.qmin = np.full(self.N, -np.inf)
-#         self.qmax = np.full(self.N, np.inf)
-#         self.qspeed = np.full(self.N, np.inf)
-
-#         for joint in joints:
-#             i = self.jointindex[joint.get('name')]
-#             limit = joint.find('limit')
-#             if limit is None:
-#                 continue
-#             if joint.get('type') != 'continuous':
-#                 self.qmin[i] = float(limit.get('lower'))
-#                 self.qmax[i] = float(limit.get('upper'))
-#             if limit.get('velocity') is not None:
-#                 self.qspeed[i] = float(limit.get('velocity'))
-
-#         # Initial joint configuration.
-#         self.q0 = np.zeros(self.N)
-#         self.q0[self.sliderindex] = self.contact_distance
-#         self.qc = self.q0.copy()
-
-#         # Ready configuration: waist, right arm, left arm.
-#         self.qready = self.q0.copy()
-#         self.qready[self.activeindex] = np.radians(np.array([
-#             -30.0, 0.0, 0.0,
-#             -5.671858, -8.240805, 17.358026, -29.334768, 11.225728, 31.608298, -24.248279,
-#             -18.361127, -21.015172, -34.339709, 36.959159, 5.902497, -10.934463, 45.202838
-#         ]))
-
-#         for q in (self.q0, self.qready):
-#             if np.any(q < self.qmin) or np.any(q > self.qmax):
-#                 raise ValueError('Initial or ready configuration exceeds physical joint limits')
-
-#         # Starting sweet spot and relative grip orientation.
-#         pR, RR, _, pL, RL, _ = self.both_fkin(self.qready[self.activeindex])
-#         self.pstart = pR.copy()
-#         self.Rgrip = RR.T @ RL
-
-#         grip_error = np.linalg.norm(pR + RR @ self.left_offset - pL)
-#         if grip_error > 0.01:
-#             raise ValueError(f'Ready pose does not close the two-hand grip: error = {1000*grip_error:.1f} mm')
-
-#         # Desired contact position and velocity, both in pelvis coordinates.
-#         # Velocity is the full vector, not just its magnitude.
-#         self.pcontact = np.array([0.792, 0.1, 0.104])
-#         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
-
-#         # Phase durations.
-#         self.Tready = 4.0
-#         self.Tcontact = 5.0
-#         self.Tstop = 1.0
-#         self.Thold = 2.0
-
-#         # Continue beyond contact while slowing to rest.
-#         self.pstop = self.pcontact + 0.5 * self.Tstop * self.vcontact
-
-#         # IK parameters. No prescribed orientation or secondary posture task.
-#         self.lam = 20.0
-#         self.gamma = 0.01
-
-#         self.contact_checked = False
-#         self.contact_position_tolerance = 0.01
-#         self.contact_velocity_tolerance = 0.02
-#         self.grip_position_tolerance = 0.01
-#         self.grip_orientation_tolerance = np.radians(5.0)
-#         self.last_limit_warning = -np.inf
-
-#         ##############################################################
-#         # SETUP THE LOGISTICS OF THE NODE.
-
-#         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
-#         self.pubcontact = self.create_publisher(Marker, '/contact_target', 10)
-
-#         self.started = False
-#         self.dt = 0.01
-#         self.step = 0
-#         self.t = 0.0
-#         self.now = self.get_clock().now()
-#         self.timer = self.create_timer(self.dt, self.update)
-
-#         self.get_logger().info('Waiting for a /joint_states subscriber...')
-#         self.get_logger().info('Contact point [pelvis, m]: ' + np.array2string(self.pcontact, precision=4))
-#         self.get_logger().info('Contact velocity [pelvis, m/s]: ' + np.array2string(self.vcontact, precision=4))
-
-#     # Shutdown.
-#     def shutdown(self):
-#         self.timer.cancel()
-#         self.destroy_timer(self.timer)
-#         self.destroy_node()
-
-#     # Evaluate both chains and embed their Jacobians in the active joint order.
-#     def both_fkin(self, qa):
-#         qr = np.concatenate((qa[self.rightcolumns], [self.contact_distance]))
-#         pR, RR, JvR, JwR = self.rightchain.fkin(qr)
-#         pL, RL, JvL, JwL = self.leftchain.fkin(qa[self.leftcolumns])
-
-#         JR = np.zeros((6, len(self.activenames)))
-#         JL = np.zeros((6, len(self.activenames)))
-#         JR[:, self.rightcolumns] = np.vstack((JvR[:, :10], JwR[:, :10]))
-#         JL[:, self.leftcolumns] = np.vstack((JvL, JwL))
-#         return pR, RR, JR, pL, RL, JL
-
-#     # Cross-product matrix: skew(v) @ w = v cross w.
-#     def skew(self, v):
-#         x, y, z = v
-#         return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
-
-#     # Damped IK, re-solving with remaining joints when a bound is reached.
-#     def solve_ik(self, J, xr, qa):
-#         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
-#         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
-
-#         qdot = np.zeros(len(qa))
-#         free = np.ones(len(qa), dtype=bool)
-#         limited = False
-
-#         for _ in range(len(qa) + 1):
-#             if not np.any(free):
-#                 break
-
-#             Jfree = J[:, free]
-#             remaining = xr - J[:, ~free] @ qdot[~free]
-#             A = Jfree @ Jfree.T + self.gamma**2 * np.eye(len(xr))
-#             qdot[free] = Jfree.T @ np.linalg.solve(A, remaining)
-
-#             violation = np.maximum(lower - qdot, qdot - upper)
-#             violation[~free] = -np.inf
-#             i = int(np.argmax(violation))
-
-#             if violation[i] <= 1e-10:
-#                 break
-
-#             qdot[i] = np.clip(qdot[i], lower[i], upper[i])
-#             free[i] = False
-#             limited = True
-
-#         # Remove floating-point overshoot at a bound.
-#         return np.clip(qdot, lower, upper), limited
-
-#     # Display the desired contact location.
-#     def publish_contact_target(self):
-#         marker = Marker()
-#         marker.header = Header(stamp=self.now.to_msg(), frame_id='pelvis')
-#         marker.ns = 'contact_target'
-#         marker.id = 0
-#         marker.type = Marker.SPHERE
-#         marker.action = Marker.ADD
-#         marker.pose.position.x = float(self.pcontact[0])
-#         marker.pose.position.y = float(self.pcontact[1])
-#         marker.pose.position.z = float(self.pcontact[2])
-#         marker.pose.orientation.w = 1.0
-#         marker.scale.x = marker.scale.y = marker.scale.z = 0.04
-#         marker.color.r = 1.0
-#         marker.color.a = 1.0
-#         self.pubcontact.publish(marker)
-
-#     # Report contact using the current kinematics and commanded velocity.
-#     def check_contact(self, pR, JR, qadot, grip_error, angle_error, t):
-#         self.contact_checked = True
-#         vactual = JR[:3] @ qadot
-#         position_error = np.linalg.norm(pR - self.pcontact)
-#         velocity_error = np.linalg.norm(vactual - self.vcontact)
-
-#         success = (position_error <= self.contact_position_tolerance
-#                    and velocity_error <= self.contact_velocity_tolerance
-#                    and np.linalg.norm(grip_error) <= self.grip_position_tolerance
-#                    and angle_error <= self.grip_orientation_tolerance
-#                    and abs(t - self.Tcontact) <= 0.5 * self.dt)
-
-#         result = 'SUCCESS' if success else 'FAILURE'
-#         self.get_logger().info(f'CONTACT {result}: position error={1000*position_error:.2f} mm, velocity error={velocity_error:.4f} m/s')
-#         self.get_logger().info(f'Grip error={1000*np.linalg.norm(grip_error):.2f} mm, relative orientation error={np.degrees(angle_error):.2f} deg')
-#         self.get_logger().info('Actual velocity: ' + np.array2string(vactual, precision=4))
-#         self.get_logger().info('Desired velocity: ' + np.array2string(self.vcontact, precision=4))
-
-#     # Finish without publishing an invalid command.
-#     def stop(self, reason):
-#         if not self.contact_checked:
-#             self.get_logger().error('CONTACT FAILURE: trajectory stopped before contact.')
-#             self.contact_checked = True
-#         self.get_logger().error(reason)
-#         if not self.future.done():
-#             self.future.set_result(reason)
-
-#     # Update - send a new joint command every time step.
-#     def update(self):
-#         if self.future.done():
-#             return
-
-#         if not self.started:
-#             if not self.count_subscribers('/joint_states'):
-#                 return
-#             self.started = True
-#             self.get_logger().info('Starting trajectory')
-
-#         self.t = self.step * self.dt
-#         self.step += 1
-#         self.now = self.get_clock().now()
-#         self.publish_contact_target()
-
-#         ##############################################################
-#         # COMPUTE THE TRAJECTORY AT THIS TIME INSTANCE.
-
-#         t1 = self.Tready
-#         t2 = t1 + self.Tcontact
-#         t3 = t2 + self.Tstop
-#         t4 = t3 + self.Thold
-
-#         if self.t > t4:
-#             self.future.set_result('Trajectory has ended')
-#             return
-
-#         if self.t < t1:
-#             # JOINT MOTION: initial configuration --> ready pose.
-#             qc, qcdot = goto5(self.t, self.Tready, self.q0, self.qready)
-
-#         else:
-#             # CARTESIAN MOTION: move only the sweet spot to contact.
-#             t = self.t - t1
-#             zero = np.zeros(3)
-
-#             if self.t < t2:
-#                 pd, vd = spline5(t, self.Tcontact, self.pstart, self.pcontact, zero, self.vcontact, zero, zero)
-#             elif self.t < t3:
-#                 pd, vd = spline5(self.t - t2, self.Tstop, self.pcontact, self.pstop, self.vcontact, zero, zero, zero)
-#             else:
-#                 pd = self.pstop.copy()
-#                 vd = zero
-
-#             qa = self.qc[self.activeindex].copy()
-#             pR, RR, JR, pL, RL, JL = self.both_fkin(qa)
-
-#             # Keep the left hand attached to the actual moving bat.
-#             offset = RR @ self.left_offset
-#             grip_error = pR + offset - pL
-#             Rgrip_desired = RR @ self.Rgrip
-
-#             # The grip target moves when the right arm moves.
-#             Jgrip = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]
-#             Jrelative = JL[3:] - JR[3:]
-
-#             J = np.vstack((JR[:3], Jgrip, Jrelative))
-#             xr = np.concatenate((vd + self.lam * ep(pd, pR), self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
-
-#             if not np.all(np.isfinite(J)) or not np.all(np.isfinite(xr)):
-#                 self.stop('Nonfinite inverse-kinematics input')
-#                 return
-
-#             qadot, limited = self.solve_ik(J, xr, qa)
-
-#             if limited and self.t - self.last_limit_warning >= 1.0:
-#                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
-#                 self.last_limit_warning = self.t
-
-#             if not self.contact_checked and t >= self.Tcontact - 1e-9:
-#                 cosine = (np.trace(Rgrip_desired.T @ RL) - 1.0) / 2.0
-#                 angle_error = np.arccos(np.clip(cosine, -1.0, 1.0))
-#                 self.check_contact(pR, JR, qadot, grip_error, angle_error, t)
-
-#             qc = self.qc.copy()
-#             qc[self.activeindex] = qa + self.dt * qadot
-
-#             # Roundoff only; physical limits are already included in IK.
-#             qc[self.activeindex] = np.clip(qc[self.activeindex], self.qmin[self.activeindex], self.qmax[self.activeindex])
-#             qcdot = np.zeros(self.N)
-#             qcdot[self.activeindex] = (qc[self.activeindex] - qa) / self.dt
-
-#         qc[self.sliderindex] = self.contact_distance
-#         qcdot[self.sliderindex] = 0.0
-
-#         invalid = ~np.isfinite(qc) | ~np.isfinite(qcdot) | (qc < self.qmin) | (qc > self.qmax)
-#         if np.any(invalid):
-#             for i in np.flatnonzero(invalid):
-#                 self.get_logger().error(f'Invalid command for {self.jointnames[i]}: position={qc[i]}, velocity={qcdot[i]}')
-#             self.stop('Trajectory exceeded a physical joint limit or produced a nonfinite command')
-#             return
-
-#         self.qc = qc.copy()
-
-#         ##############################################################
-#         # FINISH BY PUBLISHING THE DATA.
-
-#         header = Header(stamp=self.now.to_msg(), frame_id='pelvis')
-#         self.pubjoint.publish(JointState(header=header, name=self.jointnames, position=qc.tolist(), velocity=qcdot.tolist()))
-
-
-# #
-# # Main Code
-# #
-# def main(args=None):
-#     rclpy.init(args=args)
-#     future = Future()
-#     trajectory = None
-
-#     try:
-#         trajectory = TrajectoryNode('trajectory', future)
-#         rclpy.spin_until_future_complete(trajectory, future)
-#         reason = future.result() if future.done() else 'Interrupted'
-#         trajectory.get_logger().info('Stopping: ' + reason)
-#     except KeyboardInterrupt:
-#         pass
-#     finally:
-#         if trajectory is not None:
-#             trajectory.shutdown()
-#         if rclpy.ok():
-#             rclpy.shutdown()
-
-
-# if __name__ == '__main__':
-#     main()
