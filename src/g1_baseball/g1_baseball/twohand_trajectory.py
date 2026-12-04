@@ -487,7 +487,7 @@ class TrajectoryNode(Node):
             # INVERSE KINEMATICS
             
             # The grip target moves when the right arm moves
-            Jgrip = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]
+            Jgrip = JL[:3] - JR[:3] + np.cross(offset, JR[3:])
             Jrelative = JL[3:] - JR[3:]
 
             J = np.vstack((JR[:3], Jgrip, Jrelative))
