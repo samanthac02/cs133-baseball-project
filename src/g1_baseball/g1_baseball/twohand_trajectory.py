@@ -199,7 +199,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.392, -0.3, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.592, 0.0, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
