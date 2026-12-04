@@ -189,30 +189,30 @@ class TrajectoryNode(Node):
         self.Troll = 0.8
         self.Twaist = self.Textend + self.Troll
         self.Twrap = 1.8
-        self.Tfollow = self.Textend + self.Troll + self.Twrap
+        self.Tfollow = self.Textend + self.Twrap
         self.Tentry = 0.25
         self.follow_initialized = False
         self.waist_finish = np.radians(np.array([72.595, 29.7938, 26.933]))  
         self.follow_waist_command = None   
 
         # Arm wrapping during follow-through
-        self.Twrist_roll = self.Troll
-        self.Twrist_yaw = 0.5 * self.Twrap
-        self.Telbow_bend = 0.5 * self.Twrap
-        self.joint_wrap_changes = [
-            {
-                'right_wrist_roll_joint': 15.0,
-                'left_wrist_roll_joint': -15.0,
-            },
-            {
-                'right_wrist_yaw_joint': 15.0,
-                'left_wrist_yaw_joint': -15.0,
-            },
-            {
-                'right_elbow_joint': -25.0,
-                'left_elbow_joint': -25.0,
-            }
-        ]
+        # self.Twrist_roll = self.Troll
+        # self.Twrist_yaw = 0.5 * self.Twrap
+        # self.Telbow_bend = 0.5 * self.Twrap
+        # self.joint_wrap_changes = [
+        #     {
+        #         'right_wrist_roll_joint': 15.0,
+        #         'left_wrist_roll_joint': -15.0,
+        #     },
+        #     {
+        #         'right_wrist_yaw_joint': 15.0,
+        #         'left_wrist_yaw_joint': -15.0,
+        #     },
+        #     {
+        #         'right_elbow_joint': -25.0,
+        #         'left_elbow_joint': -25.0,
+        #     }
+        # ]
 
         # Task-space wrap after the first wrist roll
         self.task_wrap_initialized = False
@@ -274,7 +274,7 @@ class TrajectoryNode(Node):
         self.gamma = 0.01
 
         # Joint-driven motion after the existing extension phase
-        self.joint_wrap_initialized = False
+        # self.joint_wrap_initialized = False
         self.lam_joint_wrap = 2.0
 
         # Low priority orientation task
@@ -792,7 +792,7 @@ class TrajectoryNode(Node):
 
         # keep the existing extension controller unchanged
         if t > self.Textend + 1e-9:
-            return self.joint_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
+            return self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
 
         hB, vhB = self.follow_spline(t, self.follow_h, self.follow_hdot)
         angles, rates = self.follow_spline(t, self.follow_angles, self.follow_rates)
@@ -865,113 +865,113 @@ class TrajectoryNode(Node):
         self.last_follow_velocity = qdot.copy()
         return qdot, limited
 
-    def initialize_joint_wrap(self, t, qa):
-        '''
-        Start joint references from the actual extended configuration.
-        '''
-        self.joint_wrap_start = t
-        points = [qa[3:].copy()]
+    # def initialize_joint_wrap(self, t, qa):
+    #     '''
+    #     Start joint references from the actual extended configuration.
+    #     '''
+    #     self.joint_wrap_start = t
+    #     points = [qa[3:].copy()]
 
-        lower = self.qmin[self.activeindex[3:]] + np.radians(2.0)
-        upper = self.qmax[self.activeindex[3:]] - np.radians(2.0)
+    #     lower = self.qmin[self.activeindex[3:]] + np.radians(2.0)
+    #     upper = self.qmax[self.activeindex[3:]] - np.radians(2.0)
 
-        for changes in self.joint_wrap_changes:
-            target = points[-1].copy()
+    #     for changes in self.joint_wrap_changes:
+    #         target = points[-1].copy()
 
-            for name, degrees in changes.items():
-                i = self.activenames.index(name) - 3
-                target[i] += np.radians(degrees)
+    #         for name, degrees in changes.items():
+    #             i = self.activenames.index(name) - 3
+    #             target[i] += np.radians(degrees)
 
-            points.append(np.clip(target, lower, upper))
+    #         points.append(np.clip(target, lower, upper))
 
-        self.joint_wrap_points = np.array(points)
-        self.joint_wrap_rates = np.zeros_like(self.joint_wrap_points)
-        self.joint_wrap_rates[0] = self.last_follow_velocity[3:].copy()
+    #     self.joint_wrap_points = np.array(points)
+    #     self.joint_wrap_rates = np.zeros_like(self.joint_wrap_points)
+    #     self.joint_wrap_rates[0] = self.last_follow_velocity[3:].copy()
 
-        self.joint_wrap_initialized = True
-        self.get_logger().info('Starting wrist-roll, wrist-yaw, elbow-bend sequence')
+    #     self.joint_wrap_initialized = True
+    #     self.get_logger().info('Starting wrist-roll, wrist-yaw, elbow-bend sequence')
 
-    def joint_wrap_reference(self, t):
-        '''
-        Three connected joint splines, beginning at the measured pose.
-        '''
-        times = np.array([0.0, self.Twrist_roll, self.Twrist_roll + self.Twrist_yaw, self.Twrist_roll + self.Twrist_yaw + self.Telbow_bend])
+    # def joint_wrap_reference(self, t):
+    #     '''
+    #     Three connected joint splines, beginning at the measured pose.
+    #     '''
+    #     times = np.array([0.0, self.Twrist_roll, self.Twrist_roll + self.Twrist_yaw, self.Twrist_roll + self.Twrist_yaw + self.Telbow_bend])
 
-        t = float(np.clip(t, 0.0, times[-1]))
+    #     t = float(np.clip(t, 0.0, times[-1]))
 
-        if t < times[1]:
-            i = 0
-        elif t < times[2]:
-            i = 1
-        else:
-            i = 2
+    #     if t < times[1]:
+    #         i = 0
+    #     elif t < times[2]:
+    #         i = 1
+    #     else:
+    #         i = 2
 
-        zero = np.zeros_like(self.joint_wrap_points[0])
+    #     zero = np.zeros_like(self.joint_wrap_points[0])
 
-        return spline5(t - times[i], times[i + 1] - times[i], self.joint_wrap_points[i], self.joint_wrap_points[i + 1], self.joint_wrap_rates[i], self.joint_wrap_rates[i + 1], zero, zero)
+    #     return spline5(t - times[i], times[i + 1] - times[i], self.joint_wrap_points[i], self.joint_wrap_points[i + 1], self.joint_wrap_rates[i], self.joint_wrap_rates[i + 1], zero, zero)
 
-    def joint_wrap_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
-        '''
-        Follow joint references while preserving the two-hand grip.
-        The existing waist spline supplies the waist velocity.
-        '''
-        if not self.joint_wrap_initialized:
-            self.initialize_joint_wrap(t, qa)
+    # def joint_wrap_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
+    #     '''
+    #     Follow joint references while preserving the two-hand grip.
+    #     The existing waist spline supplies the waist velocity.
+    #     '''
+    #     if not self.joint_wrap_initialized:
+    #         self.initialize_joint_wrap(t, qa)
 
-        if t - self.joint_wrap_start > self.Twrist_roll + 1e-9:
-            return self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
+    #     if t - self.joint_wrap_start > self.Twrist_roll + 1e-9:
+    #         return self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
 
-        qreference, qreference_dot = self.joint_wrap_reference(t - self.joint_wrap_start)
+    #     qreference, qreference_dot = self.joint_wrap_reference(t - self.joint_wrap_start)
 
-        # Primary task: maintain the relative two-hand grip
-        J = np.vstack((Jgrip, Jrelative))
+    #     # Primary task: maintain the relative two-hand grip
+    #     J = np.vstack((Jgrip, Jrelative))
 
-        xr = np.concatenate((
-            self.lam * grip_error,
-            self.lam * eR(Rgrip_desired, RL)
-        ))
+    #     xr = np.concatenate((
+    #         self.lam * grip_error,
+    #         self.lam * eR(Rgrip_desired, RL)
+    #     ))
 
-        qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
+    #     qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
 
-        # Joint motion is the preference beneath the grip constraint
-        preferred = np.zeros(len(qa))
-        preferred[:3] = waist_velocity
+    #     # Joint motion is the preference beneath the grip constraint
+    #     preferred = np.zeros(len(qa))
+    #     preferred[:3] = waist_velocity
 
-        preferred[3:] = qreference_dot + self.lam_joint_wrap * (qreference - qa[3:])
+    #     preferred[3:] = qreference_dot + self.lam_joint_wrap * (qreference - qa[3:])
 
-        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
-        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+    #     lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
+    #     upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
 
-        lower[:3] = waist_velocity
-        upper[:3] = waist_velocity
+    #     lower[:3] = waist_velocity
+    #     upper[:3] = waist_velocity
 
-        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
+    #     free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
 
-        if np.any(free):
-            Jfree = J[:, free]
-            N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
+    #     if np.any(free):
+    #         Jfree = J[:, free]
+    #         N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
 
-            correction = np.zeros(len(qa))
-            correction[free] = N @ (preferred[free] - qdot[free])
+    #         correction = np.zeros(len(qa))
+    #         correction[free] = N @ (preferred[free] - qdot[free])
 
-            fraction = 1.0
+    #         fraction = 1.0
 
-            for i in range(len(qa)):
-                if correction[i] > 0.0:
-                    fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
-                elif correction[i] < 0.0:
-                    fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
+    #         for i in range(len(qa)):
+    #             if correction[i] > 0.0:
+    #                 fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
+    #             elif correction[i] < 0.0:
+    #                 fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
 
-            fraction = np.clip(fraction, 0.0, 1.0)
+    #         fraction = np.clip(fraction, 0.0, 1.0)
 
-            if fraction < 1.0:
-                fraction *= 0.99
+    #         if fraction < 1.0:
+    #             fraction *= 0.99
 
-            qdot += fraction * correction
+    #         qdot += fraction * correction
 
-        qdot[:3] = waist_velocity
-        self.last_follow_velocity = qdot.copy()
-        return qdot, limited
+    #     qdot[:3] = waist_velocity
+    #     self.last_follow_velocity = qdot.copy()
+    #     return qdot, limited
 
     def initialize_task_wrap(self, t, qa, pR, RR, JR):
         '''
