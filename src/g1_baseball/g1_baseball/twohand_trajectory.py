@@ -174,12 +174,12 @@ class TrajectoryNode(Node):
         self.Rgrip = RR.T @ RL
 
         # Changeable parameters (will be replaced with baseball)
-        self.pcontact = np.array([0.792, 0.5, 0.104])
+        self.pcontact = np.array([0.792, 0.4, 0.104])
         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
         
         # Phase durations
         self.Tready = 4.0
-        self.Tcontact = 5.0
+        self.Tcontact = 3.3
         self.Tstop = 1.0
         self.Thold = 2.0
         self.Tshaft = 0.85 * self.Tcontact
@@ -266,7 +266,7 @@ class TrajectoryNode(Node):
         self.Thandoff_end = 0.70 * self.Tcontact
 
         # Lowest-priority preference for an upright torso
-        self.use_upright = True
+        self.use_upright = False #True
         self.lam_upright = 0.8
 
         self.upright_columns = np.array([
