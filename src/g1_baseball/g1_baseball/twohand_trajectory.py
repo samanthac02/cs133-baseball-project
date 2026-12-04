@@ -176,6 +176,13 @@ class TrajectoryNode(Node):
         # Changeable parameters (will be replaced with baseball)
         self.pcontact = np.array([0.792, 0.1, 0.104])
         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
+        
+        # Phase durations
+        self.Tready = 4.0
+        self.Tcontact = 5.0
+        self.Tstop = 1.0
+        self.Thold = 2.0
+        self.Tshaft = 0.85 * self.Tcontact
 
         # Encode the bat shaft sweep during swing
         self.sweep_direction = 1.0
@@ -209,13 +216,6 @@ class TrajectoryNode(Node):
 
         # Initially travel around the body before extending outward
         self.Tradius = 0.35 * self.Tcontact
-        
-
-        # Phase durations
-        self.Tready = 4.0
-        self.Tcontact = 5.0
-        self.Tstop = 1.0
-        self.Thold = 2.0
 
         self.pstop = self.pcontact + 0.5 * self.Tstop * self.vcontact
 
@@ -227,6 +227,11 @@ class TrajectoryNode(Node):
         self.use_orientation = True
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
+        
+        p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qread[self.activeindex])
+        self.shaft_ready = R_ready[:, 2].copy()
+        up = np.array([0.0, 0.0, 1.0])
+        self.shaft_contact = np.cross(self.hit_direction, up)
 
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
