@@ -214,13 +214,25 @@ class TrajectoryNode(Node):
             }
         ]
 
+        # Task-space wrap after the first wrist roll
+        self.task_wrap_initialized = False
+        self.Tacross = 0.5 * self.Twrap
+
+        # Right-grip waypoint in torso coordinates
+        self.h_wrap_mid = np.array([0.30, 0.12, 0.24])
+
+        # Finish with the shaft pointing upward and backward
+        self.shaft_wrap_finish = np.array([-0.4, 0.0, 1.0])
+        self.shaft_wrap_finish /= np.linalg.norm(self.shaft_wrap_finish)
+        self.last_task_wrap_log = -np.inf
+
+
         self.h_extend = np.array([0.48, -0.02, 0.18])
         self.h_roll = np.array([0.46, 0.06, 0.22])
         self.h_finish = np.array([0.14, 0.18, 0.32])
         self.roll_angle = np.radians(45.0)
         self.lam_follow = 3.0
         self.elbow_follow_weight = 1.0
-
 
         # Encode the bat shaft sweep during swing
         self.sweep_direction = 1.0
@@ -668,6 +680,7 @@ class TrajectoryNode(Node):
         '''
         Snapshot the actual contact state
         '''
+        self.task_wrap_initialized = False
         self.joint_wrap_initialized = False
         self.last_follow_velocity = qdot.copy()
 
@@ -779,7 +792,7 @@ class TrajectoryNode(Node):
 
         # keep the existing extension controller unchanged
         if t > self.Textend + 1e-9:
-            return self.joint_wrap_command(t, qa, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
+            return self.joint_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
 
         hB, vhB = self.follow_spline(t, self.follow_h, self.follow_hdot)
         angles, rates = self.follow_spline(t, self.follow_angles, self.follow_rates)
@@ -897,13 +910,16 @@ class TrajectoryNode(Node):
 
         return spline5(t - times[i], times[i + 1] - times[i], self.joint_wrap_points[i], self.joint_wrap_points[i + 1], self.joint_wrap_rates[i], self.joint_wrap_rates[i + 1], zero, zero)
 
-    def joint_wrap_command(self, t, qa, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
+    def joint_wrap_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
         '''
         Follow joint references while preserving the two-hand grip.
         The existing waist spline supplies the waist velocity.
         '''
         if not self.joint_wrap_initialized:
             self.initialize_joint_wrap(t, qa)
+
+        if t - self.joint_wrap_start > self.Twrist_roll + 1e-9:
+            return self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
 
         qreference, qreference_dot = self.joint_wrap_reference(t - self.joint_wrap_start)
 
@@ -954,8 +970,197 @@ class TrajectoryNode(Node):
             qdot += fraction * correction
 
         qdot[:3] = waist_velocity
+        self.last_follow_velocity = qdot.copy()
         return qdot, limited
-    
+
+    def initialize_task_wrap(self, t, qa, pR, RR, JR):
+        '''
+        Start task wrapping from the actual post-roll state.
+        '''
+        self.task_wrap_start = t
+
+        pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
+        qdot = self.last_follow_velocity
+
+        offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+        h = pR - offset
+
+        Jhand = JR[:3] + self.skew(offset) @ JR[3:]
+        vh = Jhand @ qdot
+
+        vT = JvT @ qdot[:3]
+        wT = JwT @ qdot[:3]
+
+        self.task_h_start = RT.T @ (h - pT)
+        self.task_h_velocity = RT.T @ (
+            vh - vT - np.cross(wT, h - pT)
+        )
+
+        # Shared velocity through the intermediate hand waypoint
+        self.task_h_mid_velocity = (self.h_finish - self.task_h_start) / self.Twrap
+
+        self.task_R_start = RT.T @ RR
+        wB = RT.T @ (JR[3:] @ qdot - wT)
+        self.task_angle_velocity = self.task_R_start.T @ wB
+
+        # Build an orientation reference that brings the shaft upward/backward
+        start_axis = self.task_R_start[:, 2]
+        finish_axis = self.shaft_wrap_finish
+
+        axis = np.cross(start_axis, finish_axis)
+        length = np.linalg.norm(axis)
+        cosine = np.clip(start_axis @ finish_axis, -1.0, 1.0)
+        angle = np.arctan2(length, cosine)
+
+        if length > 1e-8:
+            axis /= length
+        else:
+            axis = self.task_R_start[:, 0].copy()
+
+        Q = Rotn(axis, float(angle))
+        self.task_angle_finish = self.xyz_angles(
+            self.task_R_start.T @ Q @ self.task_R_start
+        )
+
+        # Soft elbow-bending preference, not a required joint trajectory
+        self.task_elbow_start = qa[self.elbowcolumns].copy()
+
+        lower = self.qmin[self.activeindex[self.elbowcolumns]] + np.radians(2.0)
+        upper = self.qmax[self.activeindex[self.elbowcolumns]] - np.radians(2.0)
+
+        self.task_elbow_finish = np.clip(
+            self.task_elbow_start - np.radians(25.0),
+            lower, upper
+        )
+
+        self.task_wrap_initialized = True
+        self.get_logger().info('Starting task-space arm wrap')
+
+    def task_wrap_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
+        '''
+        Move the hands toward the left shoulder while guiding the shaft
+        Preserve the existing prescribed waist motion
+        '''
+        if not self.task_wrap_initialized:
+            self.initialize_task_wrap(t, qa, pR, RR, JR)
+
+        tau = float(np.clip(t - self.task_wrap_start, 0.0, self.Twrap))
+        zero = np.zeros(3)
+
+        # Hand path: actual position --> across chest --> left shoulder
+        if tau < self.Tacross:
+            hB, vhB = spline5(tau, self.Tacross, self.task_h_start, self.h_wrap_mid, self.task_h_velocity, self.task_h_mid_velocity, zero, zero)
+        else:
+            hB, vhB = spline5(tau - self.Tacross, self.Twrap - self.Tacross, self.h_wrap_mid, self.h_finish, self.task_h_mid_velocity, zero, zero, zero)
+
+        angles, rates = spline5(tau, self.Twrap, zero, self.task_angle_finish, self.task_angle_velocity, zero, zero, zero)
+
+        a, b, c = angles
+        ad, bd, cd = rates
+
+        Ra = Rotx(float(a))
+        Rab = Ra @ Roty(float(b))
+        RB = self.task_R_start @ Rab @ Rotz(float(c))
+
+        wB = self.task_R_start @ (np.array([ad, 0.0, 0.0]) + Ra @ np.array([0.0, bd, 0.0]) + Rab @ np.array([0.0, 0.0, cd]))
+
+        pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
+
+        # Hand-position task relative to the moving torso
+        offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+        h = pR - offset
+        target_offset = RT @ hB
+        htarget = pT + target_offset
+
+        Jhand = JR[:3] + self.skew(offset) @ JR[3:]
+
+        Jtarget = np.zeros((3, len(qa)))
+        Jtarget[:, :3] = JvT - self.skew(target_offset) @ JwT
+
+        Jhand_relative = Jhand - Jtarget
+        hand_rate = RT @ vhB + self.lam * (htarget - h)
+
+        Jbody = np.zeros((3, len(qa)))
+        Jbody[:, :3] = JwT
+
+        E = RR[:, :2]
+        desired_axis = RT @ RB[:, 2]
+
+        Jshaft = E.T @ (JR[3:] - Jbody)
+        shaft_rate = E.T @ (RT @ wB + self.lam_orientation * np.cross(RR[:, 2], desired_axis))
+
+        # Give grip closure more weight in the combined bounded solve
+        J = np.vstack((5.0 * Jgrip, 2.0 * Jrelative, Jhand_relative, self.contact_distance * Jshaft))
+
+        xr = np.concatenate((5.0 * self.lam * grip_error, 2.0 * self.lam * eR(Rgrip_desired, RL), hand_rate, self.contact_distance * shaft_rate))
+
+        qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
+
+        # Encourage elbow bending during the second half of the wrap
+        progress, _ = goto5(np.clip(tau - self.Tacross, 0.0, self.Twrap - self.Tacross), self.Twrap - self.Tacross, 0.0, 1.0)
+
+        elbow_target = self.task_elbow_start + float(progress) * (self.task_elbow_finish - self.task_elbow_start)
+
+        secondary = np.zeros(len(qa))
+        secondary[self.elbowcolumns] = self.lam_joint_wrap * (elbow_target - qa[self.elbowcolumns])
+
+        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
+        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+
+        lower[:3] = waist_velocity
+        upper[:3] = waist_velocity
+
+        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
+
+        if np.any(free):
+            Jfree = J[:, free]
+            N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
+
+            correction = np.zeros(len(qa))
+            correction[free] = N @ secondary[free]
+
+            fraction = 1.0
+
+            for i in range(len(qa)):
+                if correction[i] > 0.0:
+                    fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
+                elif correction[i] < 0.0:
+                    fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
+
+            fraction = np.clip(fraction, 0.0, 1.0)
+
+            if fraction < 1.0:
+                fraction *= 0.99
+
+            # Only the optional elbow preference is scaled here
+            qdot += fraction * correction
+
+        qdot[:3] = waist_velocity
+        self.last_follow_velocity = qdot.copy()
+
+        # Diagnose wrap progress and joints at position/velocity bounds.
+        if self.t - self.last_task_wrap_log >= 1.0:
+            shaft_error = np.arccos(np.clip(RR[:, 2] @ desired_axis, -1.0, 1.0))
+
+            self.get_logger().info(
+                f'WRAP: hand error={1000*np.linalg.norm(htarget-h):.1f} mm, '
+                f'shaft error={np.degrees(shaft_error):.1f} deg, '
+                f'grip error={1000*np.linalg.norm(grip_error):.1f} mm'
+            )
+
+            binding = np.isclose(qdot, lower, atol=1e-6) | np.isclose(qdot, upper, atol=1e-6)
+            binding[:3] = False
+
+            if np.any(binding):
+                names = [
+                    f'{self.activenames[i]} ({np.degrees(qa[i]):.1f} deg)'
+                    for i in np.flatnonzero(binding)
+                ]
+                self.get_logger().warn('Wrap joints at position/velocity bounds: ' + ', '.join(names))
+
+            self.last_task_wrap_log = self.t
+
+        return qdot, limited
     ######
 
     
@@ -1136,7 +1341,8 @@ class TrajectoryNode(Node):
                     return
 
             if limited and self.t - self.last_limit_warning >= 1.0:
-                self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
+                phase = 'Contact' if self.t <= t2 + 1e-9 else 'Follow-through'
+                self.get_logger().warn(f'{phase}: physical joint limits are restricting IK.')
                 self.last_limit_warning = self.t
 
             if not self.contact_checked and t >= self.Tcontact - 1e-9:
