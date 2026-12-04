@@ -199,7 +199,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.592, 0.0, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.592, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
@@ -210,20 +210,43 @@ class TrajectoryNode(Node):
             raise ValueError("Contact point is too close to the swing axis")
 
         # Contact velocity tangent to the tilted reference arc.
-        direction = np.cross(self.swing_normal, radius_contact)
-        direction /= np.linalg.norm(direction)
+        # direction = np.cross(self.swing_normal, radius_contact)
+        # direction /= np.linalg.norm(direction)
 
         self.contact_speed = 0.15
-        self.vcontact = np.array([0.13595, 0.0, 0.06339]) # self.contact_speed * direction    # CHANGEABLE PARAMETER
+        launch_angle = np.radians(25.0)
+        self.vcontact = self.contact_speed * np.array([cos(launch_angle), 0.0, sin(launch_angle)]) # self.contact_speed * direction    # CHANGEABLE PARAMETER
+
+        # ---- Divide ready --> contact into setup and sweep ---- 
+        self.Tflatten = 1.2
+        self.Tsweep = self.Tcontact - self.Tflatten
+
+        self.sweep_radius = 0.30    # Shape of the sweet-spot path
+        self.sweep_angle = np.radius(60.0)
+        speed = np.linalg.norm(self.vcontact)
+        tangent = self.vcontact / speed
+        normal = np.array([0.0, 0.0, 1.0]) - np.dot(np.array([0.0, 0.0, 1.0]), tangent) * tangent # Sweep plane normal should be perpendicualr to contact velocity
+        self.path_normal = - normal / np.linalg.norm(normal)
+        radial = np.cross(tangent, self.path_normal)
+        self.path_center = self.pcontact - self.sweep_radius * radial
+
+        # work backwards around the arc to obtain sweep start
+        self.path_rstart = Rotn(self.path_normal, -self.sweep_angle) @ (self.sweep_radius * radial)
+        self.psweep_start = self.path_center + self.path_rstart
+        self.phidot_contact = speed / self.sweep_radius
+        self.beta_flat = self.beta_contact
+        Rflat = self.Rstart @ Rotx(self.beta_flat)
+        self.hsweep_start = self.psweep_start - Rflat @ self.bat_offset # Required grip position at beginning of sweep 
 
         # orientation sweep velocity at contact
-        self.omega_contact = self.contact_speed / radius_length
+        self.omega_contact = (self.theta_contact / self.sweep_angle) * self.phidot_contact
+        self.betadot_contact = 0.0
+        # -----------------------------------------------------------
 
-        # Grip position at the upright ready pose.
-        self.hstart = (self.pstart - self.Rstart @ self.bat_offset)
         Rturn_contact = Rotn(self.swing_normal, self.theta_contact)
         Rcontact = (Rturn_contact @ self.Rstart @ Rotx(self.beta_contact))
-        wcontact = (self.omega_contact * self.swing_normal + self.betadot_contact * (Rturn_contact @ self.Rstart @ np.array([1.0, 0.0, 0.0])))
+        wcontact = self.omega_contact * self.swing_normal
+
         contact_offset = Rcontact @ self.bat_offset
         self.hcontact = self.pcontact - contact_offset
         self.vhcontact = (self.vcontact - np.cross(wcontact, contact_offset))
@@ -528,12 +551,42 @@ class TrajectoryNode(Node):
 
             if t < self.Tcontact: 
                 # Phase 2 (ready --> contact)
-                hd, hdot = spline5(t, self.Tcontact, self.hstart, self.hcontact, np.zeros(3), self.vhcontact, np.zeros(3), np.zeros(3))
-                theta, thetadot = spline5(t, self.Tcontact, 0.0, self.theta_contact, 0.0, self.omega_contact, 0.0, 0.0)
-
-                beta, betadot = spline5(t, self.Tcontact, 0.0, self.beta_contact, 0.0, self.betadot_contact, 0.0, 0.0)
-
                 rho, rhodot = 0.0, 0.0
+
+                if t < self.Tflatten: 
+                    # Flatten bat and move to sweep start 
+                    hd, hdot = goto5(t, self.Tflatten, self.hstart, self.hsweep_start)
+                    beta, betadot = goto5(t, self.Tflatten, 0.0, self.beta_flat)
+
+                    theta, thetadot = 0.0, 0.0
+
+                else:
+                    # Sweep through contact
+                    tsweep = t - self.Tflatten
+                    phi, phidot = spline5(tsweep, self.Tsweep, 0.0, self.sweep_angle, 0.0, self.phidot_contact, 0.0, 0.0)
+                    phi, phidot = float(phi), float(phidot)
+
+                    radius = Rotn(self.path_normal, phi) @ self.path_rstart
+
+                    psweep = self.path_center + radius
+                    vsweep = np.cross(phidot * self.path_normal, radius)
+                    
+                    # Rotate the bat as it progresses through the sweep.
+                    theta = (self.theta_contact / self.sweep_angle) * phi
+
+                    thetadot = (self.theta_contact / self.sweep_angle) * phidot
+
+                    beta = self.beta_flat
+                    betadot = 0.0
+
+                    Rsweep = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
+
+                    wsweep = thetadot * self.swing_normal
+                    offset = Rsweep @ self.bat_offset
+
+                    # Convert the desired sweet-spot motion into grip motion.
+                    hd = psweep - offset
+                    hdot = vsweep - np.cross(wsweep, offset)
 
             else: 
                 # Phase 3 (contact --> follow through)
