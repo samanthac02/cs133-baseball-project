@@ -222,7 +222,7 @@ class TrajectoryNode(Node):
         self.Tsweep = self.Tcontact - self.Tflatten
 
         self.sweep_radius = 0.30    # Shape of the sweet-spot path
-        self.sweep_angle = np.radius(60.0)
+        self.sweep_angle = np.radians(60.0)
         speed = np.linalg.norm(self.vcontact)
         tangent = self.vcontact / speed
         normal = np.array([0.0, 0.0, 1.0]) - np.dot(np.array([0.0, 0.0, 1.0]), tangent) * tangent # Sweep plane normal should be perpendicualr to contact velocity
@@ -243,6 +243,7 @@ class TrajectoryNode(Node):
         self.betadot_contact = 0.0
         # -----------------------------------------------------------
 
+        self.hstart = self.pstart - self.Rstart @ self.bat_offset
         Rturn_contact = Rotn(self.swing_normal, self.theta_contact)
         Rcontact = (Rturn_contact @ self.Rstart @ Rotx(self.beta_contact))
         wcontact = self.omega_contact * self.swing_normal
