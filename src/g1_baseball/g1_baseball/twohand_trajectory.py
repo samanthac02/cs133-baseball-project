@@ -352,7 +352,7 @@ class TrajectoryNode(Node):
         # Remove floating-point overshoot at a bound
         return np.clip(qdot, lower, upper), limited
 
-    def shaft_segment(self, t, T, start, finish):
+    def shaft_segment(self, t, T, start, finish, long_way = False):
         '''
         Helper function to smoothly rotate one unit shaft direction toward another
         '''
@@ -361,6 +361,9 @@ class TrajectoryNode(Node):
         cosine = np.clip(start @ finish, -1.0, 1.0)
         total_angle = np.arctan2(length, cosine)
 
+        if total_angle < 1e-8:
+            return start.copy(), np.zeros(3)
+
         if length > 1e-8:
             axis /= length
         else:
@@ -368,6 +371,11 @@ class TrajectoryNode(Node):
             basis = np.eye(3)[np.argmin(np.abs(start))]
             axis = np.cross(start, basis)
             axis /= np.linalg.norm(axis)
+
+        # Reverse the route while keeping the same endpoint direction.
+        if long_way:
+            axis = -axis
+            total_angle = 2.0 * np.pi - total_angle
 
         angle, angledot = goto5(np.clip(t, 0.0, T), T, 0.0, total_angle)
 
@@ -384,7 +392,7 @@ class TrajectoryNode(Node):
             return self.shaft_segment(t, self.Tguide, self.shaft_ready, self.shaft_guide)
 
         elif t < self.Tshaft:
-            return self.shaft_segment(t - self.Tguide, self.Tshaft - self.Tguide, self.shaft_guide, self.shaft_contact)
+            return self.shaft_segment(t - self.Tguide, self.Tshaft - self.Tguide, self.shaft_guide, self.shaft_contact, long_way = True)
 
         else:
             return self.shaft_contact.copy(), np.zeros(3)
