@@ -159,7 +159,7 @@ class TrajectoryNode(Node):
         self.qa_ready = self.qready[self.activeindex].copy()
 
         pR, RR, _, _, _, _ = self.both_fkin(self.qa_ready)
-        pT, RT, _, _, _, _ = self.torsochain.fkin(self.qa_ready[:3])
+        pT, RT, _, _ = self.torsochain.fkin(self.qa_ready[:3])
 
         self.Rready_body = RT.T @ RR
         self.hready_body = RT.T @ (pR - RR @ np.array([0.0, 0.0, self.contact_distance]) - pT)
@@ -215,7 +215,7 @@ class TrajectoryNode(Node):
         # radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.692, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.792, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         ez = np.array([0.0, 0.0, 1.0])
         radius = np.linalg.norm(self.pcontact[:2])
@@ -707,13 +707,15 @@ class TrajectoryNode(Node):
             # Solve fourteen arm joints
             Jbar = self.Wtask @ J[:, 3:]
             xrbar = self.Wtask @ xr_arms
+            
+            mobility = self.mobility[3:, 3:]
 
-            A = Jbar @ self.mobility @ Jbar.T + self.gamma**2 * np.eye(12)
+            A = Jbar @ mobility @ Jbar.T + self.gamma**2 * np.eye(12)
 
-            Jdamp = np.linalg.solve(A, Jbar @ self.mobility).T
+            Jdamp = np.linalg.solve(A, Jbar @ mobility).T
 
             # Secondary joint preferences.
-            qadot_primary = Jdamp @ xrbar
+            qarmdot_primary = Jdamp @ xrbar
             reference_range = np.radians(90.0) 	# Narrower preferred ranges produce stronger centering
             qdot_secondary = self.lam_secondary * (reference_range / self.qhalfwidth)**2 * (self.qcenter - qa)
 
@@ -725,7 +727,7 @@ class TrajectoryNode(Node):
             Jplus = np.linalg.pinv(Jbar)
             N = np.eye(14) - Jplus @ Jbar
 
-            qadot = qadot_primary + N @ qdot_secondary[3:]
+            qarmdot = qarmdot_primary + N @ qdot_secondary[3:]
 
             # Reduce the whole arm step if it would cross a physical limit
             step = self.dt * qarmdot
