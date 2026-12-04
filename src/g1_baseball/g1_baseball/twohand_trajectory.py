@@ -192,7 +192,7 @@ class TrajectoryNode(Node):
         self.Tfollow = self.Textend + self.Troll + self.Twrap
         self.Tentry = 0.25
         self.follow_initialized = False
-        self.waist_finish = None    # UPDATEE
+        self.waist_finish = np.radians(np.array([72.595, 29.7938, 26.933]))  
         self.follow_waist_command = None   
 
         self.h_extend = np.array([0.48, -0.02, 0.18])
