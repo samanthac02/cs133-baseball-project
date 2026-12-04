@@ -104,14 +104,12 @@ class TrajectoryNode(Node):
 
         self.rightcolumns = np.arange(10)
         self.leftcolumns = np.array([0, 1, 2, 10, 11, 12, 13, 14, 15, 16])
+        
+        self.elbowcolumns = np.array([self.activenames.index('right_elbow_joint'), self.activenames.index('left_elbow_joint')])
 
-        self.rightchain = KinematicChain(
-            self, 'pelvis', 'bat_tip', waistnames + rightnames + [self.slidername]
-        )
-
-        self.leftchain = KinematicChain(
-            self, 'pelvis', 'left_grip', waistnames + leftnames
-        )
+        self.rightchain = KinematicChain(self, 'pelvis', 'bat_tip', waistnames + rightnames + [self.slidername])
+        self.leftchain = KinematicChain(self, 'pelvis', 'left_grip', waistnames + leftnames)
+        self.torsochain = KinematicChain(self, 'pelvis', 'torso', waistnames) 
 
         # Define the initial joint configuration.
         # Initial configuration of the full robot.
@@ -169,21 +167,24 @@ class TrajectoryNode(Node):
         self.swing_normal /= np.linalg.norm(self.swing_normal)
 
         self.beta_contact = pi/2 + self.plane_tilt
-        self.beta_finish = self.beta_contact + np.radians(5.0)
         self.betadot_contact = np.radians(5.0)
 
         # Phase durations.
         self.Tready = 4.0
         self.Tcontact = 3.0
-        self.Tfollow = 2.0
-        self.Thold = 1.0
+        self.Textend = 1.2
+        self.Troll = 1.0
+        self.Twrap = 1.8
+        self.Tfollow = self.Textend + self.Troll + self.Twrap
+        self.Thold = 2.0
+
+        self.follow_initialized = False
 
         # Swing should become flat 80% of the way to contact position
         self.flatten_angle = pi/2   
 
         # Sweep angles to choose initial endpoint pose
         self.theta_contact = np.radians(40.0)
-        self.theta_finish = np.radians(120.0)
 
         self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
 
@@ -214,8 +215,6 @@ class TrajectoryNode(Node):
         self.contact_speed = 0.15
         self.vcontact = self.contact_speed * direction    # CHANGEABLE PARAMETER
 
-        self.pfinish = center + Rotn(self.swing_normal, self.theta_finish - self.theta_contact) @ radius_contact
-
         # orientation sweep velocity at contact
         self.omega_contact = self.contact_speed / radius_length
 
@@ -227,8 +226,6 @@ class TrajectoryNode(Node):
         contact_offset = Rcontact @ self.bat_offset
         self.hcontact = self.pcontact - contact_offset
         self.vhcontact = (self.vcontact - np.cross(wcontact, contact_offset))
-        Rfinish = (Rotn(self.swing_normal, self.theta_finish) @ self.Rstart @ Rotx(self.beta_finish))
-        self.hfinish = (self.pfinish - Rfinish @ self.bat_offset)
 
         # IK parameters.
         self.lam = 20.0
@@ -381,6 +378,68 @@ class TrajectoryNode(Node):
 
         return pR, RR, JR, pL, RL, JL 
 
+        
+    def initialize_follow(self):
+        '''
+        Helper function to initialize the follow-through at contact
+        '''
+        qa = self.qc[self.activeindex].copy()
+
+        pbody, Rbody, _, _ = self.torsochain.fkin(qa[:3])
+
+        # Hand positions:
+        # contact --> extend --> roll over --> above left shoulder.
+        hextend = self.hcontact + Rbody @ np.array([0.06, 0.02, 0.02])
+        hroll = hextend + Rbody @ np.array([-0.02, 0.06, 0.04])
+        hfinish = pbody + Rbody @ np.array([0.18, 0.16, 0.30])
+
+        self.hfollow = np.array([self.hcontact, hextend, hroll, hfinish])
+
+        # Continue the sweep without another large waist turn
+        self.thetafollow = self.theta_contact + np.radians(np.array([0.0, 15.0, 25.0, 35.0]))
+
+        # Finish with the bat pointing more upward.
+        self.betafollow = np.array([self.beta_contact, self.beta_contact, self.beta_contact - np.radians(10.0), np.radians(35.0)])
+
+        # Additional rotation about the bat's own shaft.
+        self.rhofollow = np.radians(np.array([0.0, 0.0, 45.0, 60.0]))
+
+        # Preferred elbow motion: extend within the joint limits, then bend for the finish.
+        elbows = qa[self.elbowcolumns].copy()
+        self.elbowfollow = np.array([elbows, np.radians([-45.0, -45.0]), np.radians([-45.0, -45.0]), np.radians([25.0, 35.0])])
+
+        self.follow_initialized = True
+
+    def follow_spline(self, t, points, vstart, vfirst = None):
+        '''
+        Helper function to create a spline for the follow through: three connected quintic splines
+        '''
+        durations = np.array([self.Textend, self.Troll, self.Twrap])
+
+        times = np.concatenate(([0.0], np.cumsum(durations)))
+
+        velocities = np.zeros_like(points, dtype=float)
+        velocities[0] = vstart
+
+        # Shared intermediate velocities prevent stopping at each point.=
+        velocities[1] = ((points[2] - points[0]) / (times[2] - times[0]))
+        velocities[2] = ((points[3] - points[1]) / (times[3] - times[1]))
+
+        if vfirst is not None:
+            velocities[1] = vfirst
+
+        if t < times[1]:
+            i = 0
+        elif t < times[2]:
+            i = 1
+        else:
+            i = 2
+
+        localtime = np.clip(t - times[i], 0.0, durations[i])
+        zero = np.zeros_like(points[0], dtype=float)
+
+        return spline5(localtime, durations[i], points[i], points[i + 1], velocities[i], velocities[i + 1], zero, zero)
+
     # Update - send a new joint command every time step.
     def update(self):
         # Do not advance the trajectory until the viewer is ready.
@@ -434,14 +493,22 @@ class TrajectoryNode(Node):
 
                 beta, betadot = spline5(t, self.Tcontact, 0.0, self.beta_contact, 0.0, self.betadot_contact, 0.0, 0.0)
 
+                rho, rhodot = 0.0, 0.0
+
             else: 
                 # Phase 3 (contact --> follow through)
+                if not self.follow_initialized: 
+                    self.initialize_follow()
+
                 tfollow = t - self.Tcontact
 
-                hd, hdot = spline5(tfollow, self.Tfollow, self.hcontact, self.hfinish, self.vhcontact, np.zeros(3), np.zeros(3), np.zeros(3))
-                theta, thetadot = spline5(tfollow, self.Tfollow, self.theta_contact, self.theta_finish, self.omega_contact, 0.0, 0.0, 0.0)
+                hd, hdot = self.follow_spline(tfollow, self.hfollow, self.vhcontact)
+                theta, thetadot = self.follow_spline(tfollow, self.thetafollow, self.omega_contact)
 
-                beta, betadot = spline5(tfollow, self.Tfollow, self.beta_contact, self.beta_finish, self.betadot_contact, 0.0, 0.0, 0.0)
+                beta, betadot = self.follow_spline(tfollow, self.betafollow, self.betadot_contact)
+                rho, rhodot = self.follow_spline(tfollow, self.rhofollow, 0.0, vfirst=0.0)
+                elbow_d, elbow_dot = self.follow_spline(tfollow, self.elbowfollow, np.zeros(2))
+
 
             theta = float(theta)
             thetadot = float(thetadot)
@@ -449,8 +516,13 @@ class TrajectoryNode(Node):
             beta = float(beta)
             betadot = float(betadot)
 
-            Rd = Rotn(self.swing_normal, theta) @ self.Rstart @ Rotx(beta)
-            wd = thetadot * self.swing_normal + betadot * (Rotn(self.swing_normal, theta) @ self.Rstart @ np.array([1.0, 0.0, 0.0]))
+            rho = float(rho)
+            rhodot = float(rhodot)
+
+            Rturn = Rotn(self.swing_normal, theta)
+            Rtilt = Rturn @ self.Rstart @ Rotx(beta)
+            Rd = Rtilt @ Rotz(rho)
+            wd = thetadot * self.swing_normal + betadot * (Rturn @ self.Rstart @ np.array([1.0, 0.0, 0.0])) + rhodot * (Rtilt @ np.array([0.0, 0.0, 1.0]))
             
             barrel_offset = Rd @ self.bat_offset
             pd = hd + barrel_offset
@@ -496,6 +568,12 @@ class TrajectoryNode(Node):
             qadot_primary = Jdamp @ xrbar
             reference_range = np.radians(90.0) 	# Narrower preferred ranges produce stronger centering
             qdot_secondary = self.lam_secondary * (reference_range / self.qhalfwidth)**2 * (self.qcenter - qa)
+
+            # During follow-through, prefer extension followed by bending
+            if t >= self.Tcontact:
+                elbow_gain = 2.0
+                qdot_secondary[self.elbowcolumns] = (elbow_dot + elbow_gain * (elbow_d - qa[self.elbowcolumns]))
+
             Jplus = np.linalg.pinv(Jbar)
             N = np.eye(len(self.activenames)) - Jplus @ Jbar
 
@@ -607,7 +685,9 @@ class TrajectoryNode(Node):
                 )
 
             if not self.future.done():
-                self.f
+                self.future.set_result("Trajectory exceeded a joint limit or produced a nonfinite command" )
+            
+            return
             #######
 
         self.qc = qc.copy()
