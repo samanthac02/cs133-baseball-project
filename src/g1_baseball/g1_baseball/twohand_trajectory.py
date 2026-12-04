@@ -190,6 +190,14 @@ class TrajectoryNode(Node):
         self.lam = 20.0
         self.gamma = 0.01
 
+
+        # Low priority orientation task
+        self.use_orientation = True
+        self.lam_orientation = 2.0
+        self.orientation_tolerance = np.radians(5.0)
+        speed = np.linalg.norm(self.vcontact)
+        self.hit_direction = self.vcontact / speed
+
         # self.Wtask = np.diag( 
         #     [2.5, 2.5, 2.5, 1.0, 1.0, 1.0] + [7.5, 7.5, 7.5, 3.0, 3.0, 3.0]  # CHECK
         #     )
@@ -360,6 +368,60 @@ class TrajectoryNode(Node):
         # Remove floating-point overshoot at a bound
         return np.clip(qdot, lower, upper), limited
 
+    def add_orientation(self, J, JR, RR, qa, qdot, t):
+        '''
+        Helper function to compute orientation correction while preserving existing task velocity
+        '''
+        bat_axis = RR[:, 2]
+        error = self.hit_direction @ bat_axis
+
+        Jorientation = np.cross(bat_axis, self.hit_direction) @ JR[3:]
+
+        # Activate smoothly during the ready-to-contact motion.
+        ramp, _ = goto5(np.clip(t, 0.0, self.Tcontact), self.Tcontact, 0.0, 1.0)
+        desired_rate = -self.lam_orientation * float(ramp) * error
+
+        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
+        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+
+        # Use joints with room to change velocity in either direction
+        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
+
+        if not np.any(free):
+            return qdot
+
+        # Null space of the primary task using the available joints
+        Jfree = J[:, free]
+        N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
+
+        direction = N @ Jorientation[free]
+        denominator = Jorientation[free] @ direction
+
+        # No useful orientation motion is available in this null space
+        if denominator <= 1e-10:
+            return qdot
+
+        # Account for orientation motion already supplied by the primary task
+        remaining_rate = desired_rate - Jorientation @ qdot
+
+        correction = np.zeros(len(qa))
+        correction[free] = direction * remaining_rate / denominator
+
+        # Scale only the correction to respect the remaining joint bounds
+        fraction = 1.0
+        for i in range(len(qa)):
+            if correction[i] > 0.0:
+                fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
+            elif correction[i] < 0.0:
+                fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
+
+        fraction = np.clip(fraction, 0.0, 1.0)
+
+        if fraction < 1.0:
+            fraction *= 0.99
+
+        return qdot + fraction * correction
+
     
     def publish_contact_target(self):
         '''
@@ -392,7 +454,7 @@ class TrajectoryNode(Node):
 
         self.pubcontact.publish(marker)
     
-    def check_contact(self, pR, JR, qadot, grip_error, angle_error, t):
+    def check_contact(self, pR, RR, JR, qadot, grip_error, angle_error, t):
         '''
         Helper function to report contact using the current kinematics and commanded velocity
         '''
@@ -407,11 +469,24 @@ class TrajectoryNode(Node):
                    and angle_error <= self.grip_orientation_tolerance
                    and abs(t - self.Tcontact) <= 0.5 * self.dt)
 
+        
         result = 'SUCCESS' if success else 'FAILURE'
         self.get_logger().info(f'CONTACT {result}: position error={1000*position_error:.2f} mm, velocity error={velocity_error:.4f} m/s')
         self.get_logger().info(f'Grip error={1000*np.linalg.norm(grip_error):.2f} mm, relative orientation error={np.degrees(angle_error):.2f} deg')
         self.get_logger().info('Actual velocity: ' + np.array2string(vactual, precision=4))
         self.get_logger().info('Desired velocity: ' + np.array2string(self.vcontact, precision=4))
+
+        # Zero deviation means the shaft is perpendicular to the hit direction
+        bat_axis = RR[:, 2]
+        cosine = np.clip(self.hit_direction @ bat_axis, -1.0, 1.0)
+        deviation = np.arcsin(abs(cosine))
+
+        orientation_success = deviation <= self.orientation_tolerance
+        orientation_result = 'SUCCESS' if orientation_success else 'FAILURE'
+        self.get_logger().info(
+            f'BAT ORIENTATION {orientation_result}: '
+            f'deviation from perpendicular={np.degrees(deviation):.2f} deg'
+        )
 
     def skew(self, v):
         x, y, z = v
@@ -500,6 +575,10 @@ class TrajectoryNode(Node):
 
             qadot, limited = self.solve_ik(J, xr, qa)
 
+            # Use remaining freedoms to make the shaft perpendicular to desired striking direction
+            if self.use_orientation:
+                qadot = self.add_orientation(J, JR, RR, qa, qadot, t)
+
             if limited and self.t - self.last_limit_warning >= 1.0:
                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
                 self.last_limit_warning = self.t
@@ -507,7 +586,7 @@ class TrajectoryNode(Node):
             if not self.contact_checked and t >= self.Tcontact - 1e-9:
                 cosine = (np.trace(Rgrip_desired.T @ RL) - 1.0) / 2.0
                 angle_error = np.arccos(np.clip(cosine, -1.0, 1.0))
-                self.check_contact(pR, JR, qadot, grip_error, angle_error, t)
+                self.check_contact(pR, RR, JR, qadot, grip_error, angle_error, t)
 
             qc = self.qc.copy()
             qc[self.activeindex] = qa + self.dt * qadot
