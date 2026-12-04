@@ -184,6 +184,22 @@ class TrajectoryNode(Node):
         self.Thold = 2.0
         self.Tshaft = 0.85 * self.Tcontact
 
+        # Added for follow through
+        self.Textend = 1.2
+        self.Troll = 0.8
+        self.Twrap = 1.8
+        self.Tfollow = self.Textend + self.Troll + self.Twrap
+        self.Tentry = 0.25
+        self.follow_initialized = False
+
+        self.h_extend = np.array([0.48, -0.02, 0.18])
+        self.h_roll = np.array([0.46, 0.06, 0.22])
+        self.h_finish = np.array([0.14, 0.18, 0.32])
+        self.roll_angle = np.radians(45.0)
+        self.lam_follow = 3.0
+        self.elbow_follow_weight = 1.0
+
+
         # Encode the bat shaft sweep during swing
         self.sweep_direction = 1.0
         self.radius_start = np.linalg.norm(self.pstart[:2])
@@ -266,7 +282,7 @@ class TrajectoryNode(Node):
         self.Thandoff_end = 0.70 * self.Tcontact
 
         # Lowest-priority preference for an upright torso
-        self.use_upright = False #True
+        self.use_upright = False # True
         self.lam_upright = 0.8
 
         self.upright_columns = np.array([
@@ -565,9 +581,7 @@ class TrajectoryNode(Node):
         Jupright = np.zeros((len(self.upright_columns), len(qa)))
         Jupright[np.arange(len(self.upright_columns)), self.upright_columns] = 1.0
 
-        desired_rate = self.lam_upright * (
-            self.upright_target - qa[self.upright_columns]
-        )
+        desired_rate = self.lam_upright * (self.upright_target - qa[self.upright_columns])
 
         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
@@ -604,6 +618,156 @@ class TrajectoryNode(Node):
             fraction *= 0.99
 
         return qdot + fraction * correction
+
+    #### Helper functions for follow through ####
+    def xyz_angles(self, R):
+        '''
+        R = Rx(a) Ry(b) Rz(c)
+        '''
+        b = np.arcsin(np.clip(R[0, 2], -1.0, 1.0))
+        if abs(np.cos(b)) > 1e-8:
+            a = np.arctan2(-R[1, 2], R[2, 2])
+            c = np.arctan2(-R[0, 1], R[0, 0])
+        else:
+            a = 0.0
+            c = np.arctan2(R[1, 0], R[1, 1])
+        return np.array([a, b, c])
+
+    def initialize_follow(self, qa, qdot):
+        '''
+        Snapshot the actual contact state
+        '''
+        pR, RR, JR, _, _, _ = self.both_fkin(qa)
+        pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
+        offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+        h = pR - offset
+        vh = (JR[:3] + self.skew(offset) @ JR[3:]) @ qdot
+        vT = JvT @ qdot[:3]
+        wT = JwT @ qdot[:3]
+        hB = RT.T @ (h - pT)
+        vhB = RT.T @ (vh - vT - np.cross(wT, h - pT))
+        self.Rfollow_start = RT.T @ RR
+        wB = RT.T @ (JR[3:] @ qdot - wT)
+
+        self.follow_h = np.array([hB, self.h_extend, self.h_roll, self.h_finish])
+        self.follow_hdot = np.zeros((4, 3))
+        self.follow_hdot[0] = vhB
+        self.follow_hdot[1] = (self.h_roll - hB) / (self.Textend + self.Troll)
+        self.follow_hdot[2] = (self.h_finish - self.h_extend) / (self.Troll + self.Twrap)
+        # Stay extended while rolling, then retract during the wrap
+        self.follow_hdot[1, 0] = 0.0
+        self.follow_hdot[2, 0] = 0.0
+
+        # barrel upward and behind the torso
+        z = np.array([-0.4, 0.0, 1.0])
+        z /= np.linalg.norm(z)
+        x = np.array([0.0, 1.0, 0.0])
+        y = np.cross(z, x)
+        Rfinish = np.column_stack((x, y, z)) @ Rotz(self.roll_angle)
+        finish_angles = self.xyz_angles(self.Rfollow_start.T @ Rfinish)
+        roll_angles = np.array([0.0, 0.0, self.roll_angle])
+        finish_angles = roll_angles + (finish_angles - roll_angles + np.pi) % (2.0*np.pi) - np.pi
+        self.follow_angles = np.array([np.zeros(3), np.zeros(3), roll_angles, finish_angles])
+        self.follow_rates = np.zeros((4, 3))
+        self.follow_rates[0] = self.Rfollow_start.T @ wB
+        self.follow_rates[2] = finish_angles / (self.Troll + self.Twrap)
+
+        # Encourage extension, then bend for the finish
+        lower = self.qmin[self.activeindex[self.elbowcolumns]]
+        upper = self.qmax[self.activeindex[self.elbowcolumns]]
+        extended = np.clip(np.radians([80.0, 80.0]), lower + np.radians(2.0), upper - np.radians(2.0))
+        bent = np.clip(np.radians([-25.0, -25.0]), lower + np.radians(2.0), upper - np.radians(2.0))
+        self.follow_elbows = np.array([qa[self.elbowcolumns], extended, extended, bent])
+        self.follow_elbow_rates = np.zeros((4, 2))
+        self.follow_elbow_rates[0] = qdot[self.elbowcolumns]
+        self.follow_entry_velocity = qdot.copy()
+        self.follow_initialized = True
+        self.get_logger().info('Starting independent follow-through')
+
+    def follow_spline(self, t, points, velocities):
+        '''
+        Connected quintics with shared velocities and zero acceleration
+        '''
+        times = np.array([0.0, self.Textend, self.Textend + self.Troll, self.Tfollow])
+        t = float(np.clip(t, 0.0, self.Tfollow))
+        if t < times[1]:
+            i = 0
+        elif t < times[2]:
+            i = 1
+        else:
+            i = 2
+        zero = np.zeros_like(points[0])
+        return spline5(t - times[i], times[i + 1] - times[i], points[i], points[i + 1], velocities[i], velocities[i + 1], zero, zero)
+
+    def follow_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL):
+        hB, vhB = self.follow_spline(t, self.follow_h, self.follow_hdot)
+        angles, rates = self.follow_spline(t, self.follow_angles, self.follow_rates)
+        elbows, elbow_rates = self.follow_spline(t, self.follow_elbows, self.follow_elbow_rates)
+
+        pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
+        target_offset = RT @ hB
+        offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+        h = pR - offset
+        Jhand = JR[:3] + self.skew(offset) @ JR[3:]
+        Jtarget = np.zeros((3, len(qa)))
+        Jtarget[:, :3] = JvT - self.skew(target_offset) @ JwT
+
+        # Follow-through primary task: grip position relative to torso + two-hand closure
+        J = np.vstack((Jhand - Jtarget, Jgrip, Jrelative))
+        hand_rate = RT @ vhB + self.lam * (pT + target_offset - h)
+        xr = np.concatenate((hand_rate, self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
+        qdot, limited = self.solve_ik(J, xr, qa)
+
+        # Full relative grip orientation: roll at extension, then wrap upward
+        a, b, c = angles
+        ad, bd, cd = rates
+        Ra = Rotx(float(a))
+        Rab = Ra @ Roty(float(b))
+        RB = self.Rfollow_start @ Rab @ Rotz(float(c))
+        wB = self.Rfollow_start @ (np.array([ad, 0.0, 0.0]) + Ra @ np.array([0.0, bd, 0.0]) + Rab @ np.array([0.0, 0.0, cd]))
+        Jbody = np.zeros((3, len(qa)))
+        Jbody[:, :3] = JwT
+        Jrotation = JR[3:] - Jbody
+        rotation_rate = RT @ wB + self.lam_follow * eR(RT @ RB, RR)
+
+        Jelbow = np.zeros((2, len(qa)))
+        Jelbow[np.arange(2), self.elbowcolumns] = 1.0
+        elbow_rate = elbow_rates + self.lam_follow * (elbows - qa[self.elbowcolumns])
+        weight = self.elbow_follow_weight
+        orientation_weight, _ = goto5(np.clip(t - self.Textend, 0.0, self.Troll), self.Troll, 0.0, 1.0)
+        Jsecondary = np.vstack((float(orientation_weight) * Jrotation, weight * Jelbow))
+        secondary_rate = np.concatenate((float(orientation_weight) * rotation_rate, weight * elbow_rate))
+
+        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
+        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
+        if np.any(free):
+            Jfree = J[:, free]
+            N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
+            projected = Jsecondary[:, free] @ N
+            A = projected @ projected.T + self.gamma**2 * np.eye(len(secondary_rate))
+            correction = np.zeros(len(qa))
+            correction[free] = N @ projected.T @ np.linalg.solve(A, secondary_rate - Jsecondary @ qdot)
+            fraction = 1.0
+            for i in range(len(qa)):
+                if correction[i] > 0.0:
+                    fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
+                elif correction[i] < 0.0:
+                    fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
+            fraction = np.clip(fraction, 0.0, 1.0)
+            if fraction < 1.0:
+                fraction *= 0.99
+            qdot += fraction * correction
+
+        if self.use_upright:
+            qdot = self.add_upright(np.vstack((J, Jsecondary)), qa, qdot)
+
+        # Match the incoming joint velocity, then smoothly hand over control
+        blend, _ = goto5(np.clip(t, 0.0, self.Tentry), self.Tentry, 0.0, 1.0)
+        entry = np.clip(self.follow_entry_velocity, lower, upper)
+        qdot = (1.0 - float(blend)) * entry + float(blend) * qdot
+        return qdot, limited
+
     
     def publish_contact_target(self):
         '''
@@ -721,7 +885,7 @@ class TrajectoryNode(Node):
         # Define the phase boundaries.
         t1 = self.Tready
         t2 = t1 + self.Tcontact
-        t3 = t2 + self.Tstop
+        t3 = t2 + self.Tfollow
         t4 = t3 + self.Thold
 
         if self.t > t4:
@@ -767,11 +931,17 @@ class TrajectoryNode(Node):
             J = np.vstack((JR[:3], Jgrip, Jrelative))
             xr = np.concatenate((vd + self.lam * ep(pd, pR), self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
 
-            qadot, limited = self.solve_ik(J, xr, qa)
-
-            # Use remaining freedoms to make the shaft perpendicular to desired striking direction
-            if self.use_posture:
-                qadot = self.add_posture(J, pR, JR, RR, qa, qadot, t)
+            if self.t <= t2 + 1e-9: 
+                # contact controller
+                qadot, limited = self.solve_ik(J, xr, qa)
+                # Use remaining freedoms to make the shaft perpendicular to desired striking direction
+                if self.use_posture: 
+                    qadot = self.add_posture(J, pR, RR, qa, qadot, t)
+            else: 
+                if not self.follow_initialized:
+                    self.stop('Follow-through requires a captured contact state')
+                    return
+                qadot, limited = self.follow_command(self.t - t2, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL)
 
             if limited and self.t - self.last_limit_warning >= 1.0:
                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
@@ -781,6 +951,7 @@ class TrajectoryNode(Node):
                 cosine = (np.trace(Rgrip_desired.T @ RL) - 1.0) / 2.0
                 angle_error = np.arccos(np.clip(cosine, -1.0, 1.0))
                 self.check_contact(pR, RR, JR, qadot, grip_error, angle_error, t)
+                self.initialize_follow(qa, qadot)
 
             qc = self.qc.copy()
             qc[self.activeindex] = qa + self.dt * qadot
