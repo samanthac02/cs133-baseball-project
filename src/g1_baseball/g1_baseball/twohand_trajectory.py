@@ -227,11 +227,38 @@ class TrajectoryNode(Node):
         self.use_orientation = True
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
+
+        speed = np.linalg.norm(self.vcontact)
+        self.hit_direction = self.vcontact / speed
         
         p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qread[self.activeindex])
         self.shaft_ready = R_ready[:, 2].copy()
         up = np.array([0.0, 0.0, 1.0])
         self.shaft_contact = np.cross(self.hit_direction, up)
+
+        if np.linalg.norm(self.shaft_contact) < 1e-8:
+            # A vertical hit direction permits any horizontal shaft direction
+            self.shaft_contact = np.array([1.0, 0.0, 0.0])
+
+        self.shaft_contact /= np.linalg.norm(self.shaft_contact)
+
+        # Select the sign that points outward toward the contact region.
+        h_ready = p_ready - R_ready @ np.array([0.0, 0.0, self.contact_distance])
+
+        if self.shaft_contact @ (self.pcontact - h_ready) < 0.0:
+            self.shaft_contact *= -1.0
+
+        # # Backward and slightly upward relative to the loaded torso
+        # _, Rbody, _, _ = self.torsochain.fkin(self.qready[self.activeindex[:3]])
+
+        # self.shaft_guide = -Rbody[:, 0] + 0.25 * Rbody[:, 2]
+        # self.shaft_guide /= np.linalg.norm(self.shaft_guide)
+
+        # # Place the sweet spot behind the ready grip
+        # self.pguide = h_ready + self.contact_distance * self.shaft_guide
+
+        # # Shared velocity through the guide point
+        # self.vguide = (self.pcontact - self.pstart) / self.Tcontact
 
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
