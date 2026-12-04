@@ -376,6 +376,19 @@ class TrajectoryNode(Node):
 
         return direction, angular_velocity
 
+    def shaft_reference(self, t):
+        '''
+        Helper to make the barrel trail behind the body and then rotate toward contact
+        '''
+        if t < self.Tguide:
+            return self.shaft_segment(t, self.Tguide, self.shaft_ready, self.shaft_guide)
+
+        elif t < self.Tshaft:
+            return self.shaft_segment(t - self.Tguide, self.Tshaft - self.Tguide, self.shaft_guide, self.shaft_contact)
+
+        else:
+            return self.shaft_contact.copy(), np.zeros(3)
+
 
     def add_orientation(self, J, JR, RR, qa, qdot, t):
         '''
