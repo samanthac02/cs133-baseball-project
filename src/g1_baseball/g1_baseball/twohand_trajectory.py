@@ -21,6 +21,7 @@ from math               import pi, sin, cos, acos, atan2, sqrt, fmod, exp
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Header
+from visualization_msgs.msg import Marker
 
 from ament_index_python.packages import get_package_share_directory
 from hw5code.KinematicChain import KinematicChain
@@ -213,7 +214,7 @@ class TrajectoryNode(Node):
         direction /= np.linalg.norm(direction)
 
         self.contact_speed = 0.15
-        self.vcontact = self.contact_speed * direction    # CHANGEABLE PARAMETER
+        self.vcontact = np.array([0.13595, 0.0, 0.06339]) # self.contact_speed * direction    # CHANGEABLE PARAMETER
 
         # orientation sweep velocity at contact
         self.omega_contact = self.contact_speed / radius_length
@@ -321,6 +322,11 @@ class TrajectoryNode(Node):
         # Add the publisher to send joint commands.
         self.pubjoint = self.create_publisher(
             JointState, '/joint_states', 10
+        )
+
+        # Desired contact location, displayed in RViz.
+        self.pubcontact = self.create_publisher(
+            Marker, '/contact_target', 10
         )
 
         # Wait for a subscriber inside update(), so initialization
@@ -440,6 +446,38 @@ class TrajectoryNode(Node):
 
         return spline5(localtime, durations[i], points[i], points[i + 1], velocities[i], velocities[i + 1], zero, zero)
 
+    
+    def publish_contact_target(self):
+        '''
+        Helper function to display the desired bat contact location
+        '''
+        marker = Marker()
+
+        marker.header.stamp = self.now.to_msg()
+        marker.header.frame_id = 'pelvis'
+
+        marker.ns = 'contact_target'
+        marker.id = 0
+        marker.type = Marker.SPHERE
+        marker.action = Marker.ADD
+
+        marker.pose.position.x = float(self.pcontact[0])
+        marker.pose.position.y = float(self.pcontact[1])
+        marker.pose.position.z = float(self.pcontact[2])
+        marker.pose.orientation.w = 1.0
+
+        # Sphere diameter: 4 cm.
+        marker.scale.x = 0.04
+        marker.scale.y = 0.04
+        marker.scale.z = 0.04
+
+        marker.color.r = 1.0
+        marker.color.g = 0.0
+        marker.color.b = 0.0
+        marker.color.a = 1.0
+
+        self.pubcontact.publish(marker)
+
     # Update - send a new joint command every time step.
     def update(self):
         # Do not advance the trajectory until the viewer is ready.
@@ -455,6 +493,8 @@ class TrajectoryNode(Node):
 
         # Use the current ROS time for the message timestamp.
         self.now = self.get_clock().now()
+
+        self.publish_contact_target()
 
         ##############################################################
         # COMPUTE THE TRAJECTORY AT THIS TIME INSTANCE.
