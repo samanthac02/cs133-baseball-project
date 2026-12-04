@@ -265,6 +265,17 @@ class TrajectoryNode(Node):
         self.Thandoff_start = 0.35 * self.Tcontact
         self.Thandoff_end = 0.70 * self.Tcontact
 
+        # Lowest-priority preference for an upright torso
+        self.use_upright = True
+        self.lam_upright = 0.8
+
+        self.upright_columns = np.array([
+            self.activenames.index('waist_pitch_joint'),
+            self.activenames.index('waist_roll_joint')
+        ])
+
+        self.upright_target = np.zeros(len(self.upright_columns))
+
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
         self.contact_checked = False
@@ -524,6 +535,61 @@ class TrajectoryNode(Node):
         correction[free] = N @ projected.T @ np.linalg.solve(A, remaining_rate)
 
         # Keep the added correction within the available joint bounds
+        fraction = 1.0
+
+        for i in range(len(qa)):
+            if correction[i] > 0.0:
+                fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
+            elif correction[i] < 0.0:
+                fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
+
+        fraction = np.clip(fraction, 0.0, 1.0)
+
+        if fraction < 1.0:
+            fraction *= 0.99
+
+        qdot = qdot + fraction * correction
+
+        if self.use_upright:
+            Jprotected = np.vstack((J, Jsecondary))
+            qdot = self.add_upright(Jprotected, qa, qdot)
+
+        return qdot
+
+    def add_upright(self, Jprotected, qa, qdot):
+        '''
+        Prefer neutral waist pitch and roll using remaining freedom.
+        Preserve the existing swing and posture task velocities.
+        '''
+
+        Jupright = np.zeros((len(self.upright_columns), len(qa)))
+        Jupright[np.arange(len(self.upright_columns)), self.upright_columns] = 1.0
+
+        desired_rate = self.lam_upright * (
+            self.upright_target - qa[self.upright_columns]
+        )
+
+        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
+        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+
+        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
+
+        if not np.any(free):
+            return qdot
+
+        # Null space of both the primary task and current posture task.
+        Jfree = Jprotected[:, free]
+        N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
+
+        projected = Jupright[:, free] @ N
+        remaining_rate = desired_rate - Jupright @ qdot
+
+        A = projected @ projected.T + self.gamma**2 * np.eye(len(desired_rate))
+
+        correction = np.zeros(len(qa))
+        correction[free] = N @ projected.T @ np.linalg.solve(A, remaining_rate)
+
+        # Reduce only this correction if a joint bound would be crossed.
         fraction = 1.0
 
         for i in range(len(qa)):
