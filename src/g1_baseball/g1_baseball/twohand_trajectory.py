@@ -108,6 +108,7 @@ class TrajectoryNode(Node):
 
         self.rightchain = KinematicChain(self, 'pelvis', 'bat_tip', waistnames + rightnames + [self.slidername])
         self.leftchain = KinematicChain(self, 'pelvis', 'left_grip', waistnames + leftnames)
+        self.torsochain = KinematicChain(self, 'pelvis', 'torso_link', waistnames)
 
         # Physical position and velocity limits from the URDF
         self.qmin = np.full(self.N, -np.inf)
@@ -196,8 +197,9 @@ class TrajectoryNode(Node):
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
 
-        # Reach desired shaft direction halfway through swing
-        self.Tshaft = 0.5 * self.Tcontact
+        # trail behind body and then bring barrel around
+        self.Tguide = 0.30 * self.Tcontact
+        self.Tshaft = 0.85 * self.Tcontact
 
         speed = np.linalg.norm(self.vcontact)
         self.hit_direction = self.vcontact / speed
@@ -220,16 +222,17 @@ class TrajectoryNode(Node):
         if self.shaft_contact @ (self.pcontact - h_ready) < 0.0:
             self.shaft_contact *= -1.0
 
-        # Fixed rotation axis connecting the ready and contact directions
-        axis = np.cross(self.shaft_ready, self.shaft_contact)
-        axis_length = np.linalg.norm(axis)
-        cosine = np.clip(self.shaft_ready @ self.shaft_contact, -1.0, 1.0)
-        self.shaft_angle = np.arctan2(axis_length, cosine)
+        # Backward and slightly upward relative to the loaded torso
+        _, Rbody, _, _ = self.torsochain.fkin(self.qready[self.activeindex[:3]])
 
-        if axis_length > 1e-8:
-            self.shaft_turn_axis = axis / axis_length
-        else:
-            self.shaft_turn_axis = R_ready[:, 0].copy()
+        self.shaft_guide = -Rbody[:, 0] + 0.25 * Rbody[:, 2]
+        self.shaft_guide /= np.linalg.norm(self.shaft_guide)
+
+        # Place the sweet spot behind the ready grip
+        self.pguide = h_ready + self.contact_distance * self.shaft_guide
+
+        # Shared velocity through the guide point
+        self.vguide = (self.pcontact - self.pstart) / self.Tcontact
 
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
@@ -349,17 +352,30 @@ class TrajectoryNode(Node):
         # Remove floating-point overshoot at a bound
         return np.clip(qdot, lower, upper), limited
 
-    def shaft_reference(self, t): 
+    def shaft_segment(self, t, T, start, finish):
         '''
-        Helper function to obtain desired shaft direction and its angular feedforward velocity
+        Helper function to smoothly rotate one unit shaft direction toward another
         '''
-        time = np.clip(t, 0.0, self.Tshaft)
-        angle, angledot = goto5(time, self.Tshaft, 0.0, self.shaft_angle)
+        axis = np.cross(start, finish)
+        length = np.linalg.norm(axis)
+        cosine = np.clip(start @ finish, -1.0, 1.0)
+        total_angle = np.arctan2(length, cosine)
 
-        direction = Rotn(self.shaft_turn_axis, float(angle)) @ self.shaft_ready
-        angular_velocity = float(angledot) * self.shaft_turn_axis
+        if length > 1e-8:
+            axis /= length
+        else:
+            # Also handles opposite directions without dividing by zero
+            basis = np.eye(3)[np.argmin(np.abs(start))]
+            axis = np.cross(start, basis)
+            axis /= np.linalg.norm(axis)
+
+        angle, angledot = goto5(np.clip(t, 0.0, T), T, 0.0, total_angle)
+
+        direction = Rotn(axis, float(angle)) @ start
+        angular_velocity = float(angledot) * axis
 
         return direction, angular_velocity
+
 
     def add_orientation(self, J, JR, RR, qa, qdot, t):
         '''
@@ -552,7 +568,13 @@ class TrajectoryNode(Node):
 
             if self.t < t2: 
                 # Phase 2 (ready --> contact)
-                pd, vd = spline5(t, self.Tcontact, self.pstart, self.pcontact, zero, self.vcontact, zero, zero)
+                if t < self.Tguide:
+                    # Move the barrel behind the ready grip
+                    pd, vd = spline5(t, self.Tguide, self.pstart, self.pguide, zero, self.vguide, zero, zero)
+                else:
+                    # Sweep from the guide point through contact
+                    pd, vd = spline5(t - self.Tguide, self.Tcontact - self.Tguide, self.pguide, self.pcontact, self.vguide, self.vcontact, zero, zero)
+            
             elif self.t < t3:
                 pd, vd = spline5(self.t - t2, self.Tstop, self.pcontact, self.pstop, self.vcontact, zero, zero, zero)
             else:
