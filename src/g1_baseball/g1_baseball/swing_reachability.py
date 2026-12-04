@@ -151,9 +151,8 @@ def classify(candidates, elapsed, reaction_time, landing_time=math.inf):
     feasible = (arrival <= exit_time) & (arrival < landing_time) & (elapsed < landing_time)
     if feasible.any():
         index = np.argmin(np.where(feasible, arrival, np.inf))
-        return True, float(tof[index]), 'REACHABLE'
-    index = np.argmax(exit_time - tof)
-    return False, float(tof[index]), 'TOO LATE'
+        return True, float(arrival[index] - tof[index]), 'REACHABLE'
+    return False, None, 'TOO LATE'
 
 
 class SwingReachability(Node):
@@ -176,7 +175,7 @@ class SwingReachability(Node):
         self.sub = self.create_subscription(Pitch, '/baseball/pitch', self.on_pitch, qos)
         self.pitch = None
         self.timer = self.create_timer(1 / rate, self.update)
-        self.get_logger().info('Ready: full swing-path check; TOF excludes waiting and reaction time.')
+        self.get_logger().info('Ready: full swing-path check; publishing scheduled ROS start timestamps.')
 
     def value(self, name):
         return self.get_parameter(name).value
@@ -214,11 +213,18 @@ class SwingReachability(Node):
                               for entry, exit_time in windows)
         return candidates
 
-    def publish_result(self, reachable, swing_tof, reason):
-        result = {'reachable': bool(reachable), 'swing_tof_s': swing_tof}
+    def publish_result(self, reachable, start_delay, reason):
+        start_stamp = None
+        if reachable:
+            release = self.pitch.header.stamp
+            start_ns = release.sec * 10**9 + release.nanosec + round(start_delay * 1e9)
+            sec, nanosec = divmod(start_ns, 10**9)
+            start_stamp = {'sec': sec, 'nanosec': nanosec}
+        result = {'pitch_id': self.pitch.pitch_id, 'reachable': bool(reachable),
+                  'swing_start_stamp': start_stamp}
         self.pub.publish(String(data=json.dumps(result, allow_nan=False)))
         if reason != self.last_reason:
-            self.get_logger().info(f'Pitch {self.pitch.pitch_id}: {reason}; swing TOF={swing_tof}')
+            self.get_logger().info(f'Pitch {self.pitch.pitch_id}: {reason}; swing start={start_stamp}')
             self.last_reason = reason
 
     def update(self):
