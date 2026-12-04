@@ -269,6 +269,8 @@ class TrajectoryNode(Node):
         )
 
         self.joint_cost[self.activenames.index('left_wrist_pitch_joint')] = 5.0 # discourage left wrist pitch
+        self.joint_cost[self.activenames.index('right_wrist_roll_joint')] = 5.0
+        self.joint_cost[self.activenames.index('right_wrist_pitch_joint')] = 5.0
 
         
         self.mobility = np.diag (1.0 / self.joint_cost)
@@ -302,9 +304,13 @@ class TrajectoryNode(Node):
         # Per-joint preferred ranges for secondary task 
         preferred_ranges = {
             'waist_roll_joint':           (-15.0, 15.0),
-            'right_shoulder_pitch_joint': (-30.0, 30.0),
-            'right_shoulder_roll_joint':  (-10.0, 10.0),
-            'right_shoulder_yaw_joint':   (-30.0, 30.0),
+            'right_shoulder_pitch_joint': (-70.0, 70.0),
+            'right_shoulder_roll_joint':  (-45.0, 45.0),
+            'right_shoulder_yaw_joint':   (-70.0, 70.0),
+
+            'right_wrist_roll_joint':     (-25.0, 25.0),
+            'right_wrist_pitch_joint':    (-30.0, 30.0),
+            'right_wrist_yaw_joint':      (-45.0, 45.0),
         }
 
         for name, (lower, upper) in preferred_ranges.items():
