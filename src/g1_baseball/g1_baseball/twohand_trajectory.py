@@ -176,6 +176,39 @@ class TrajectoryNode(Node):
         # Changeable parameters (will be replaced with baseball)
         self.pcontact = np.array([0.792, 0.1, 0.104])
         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
+
+        # Encode the bat shaft sweep during swing
+        self.sweep_direction = 1.0
+        self.radius_start = np.linalg.norm(self.pstart[:2])
+
+        self.radius_contact = np.linalg.norm(self.pcontact[:2])
+
+        if min(self.radius_start, self.radius_contact) < 1e-6:
+            raise ValueError('Sweep endpoints must be away from the pelvis axis')
+
+        self.angle_start = np.arctan2(self.pstart[1], self.pstart[0])
+        contact_angle = np.arctan2(self.pcontact[1], self.pcontact[0])
+
+        # Unwrap the contact angle in the selected travel direction
+        travel = (self.sweep_direction * (contact_angle - self.angle_start)) % (2.0 * np.pi)
+        self.angle_contact = self.angle_start + self.sweep_direction * travel
+
+        # Convert the desired contact velocity into polar components
+        radial = self.pcontact[:2] / self.radius_contact
+        tangent = np.array([-radial[1], radial[0]])
+
+        self.radius_velocity_contact = radial @ self.vcontact[:2]
+        self.angle_velocity_contact = (tangent @ self.vcontact[:2]) / self.radius_contact
+
+        if self.sweep_direction * self.angle_velocity_contact < -1e-8:
+            raise ValueError('Contact velocity opposes the selected sweep direction')
+
+        # prevents reversal in the angular quintic spline
+        if abs(self.angle_velocity_contact) * self.Tcontact > 2.5 * travel + 1e-8:
+            raise ValueError('Shorten Tcontact or reduce tangential contact speed to avoid angular reversal')
+
+        # Initially travel around the body before extending outward
+        self.Tradius = 0.35 * self.Tcontact
         
 
         # Phase durations
@@ -186,53 +219,14 @@ class TrajectoryNode(Node):
 
         self.pstop = self.pcontact + 0.5 * self.Tstop * self.vcontact
 
-
         # IK parameters.
         self.lam = 20.0
         self.gamma = 0.01
-
 
         # Low priority orientation task
         self.use_orientation = True
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
-
-        # trail behind body and then bring barrel around
-        self.Tguide = 0.30 * self.Tcontact
-        self.Tshaft = 0.85 * self.Tcontact
-
-        speed = np.linalg.norm(self.vcontact)
-        self.hit_direction = self.vcontact / speed
-
-        # Shaft direction in ready pose
-        p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qready[self.activeindex])
-        self.shaft_ready = R_ready[:, 2].copy()
-        up = np.array([0.0, 0.0, 1.0])
-        self.shaft_contact = np.cross(self.hit_direction, up)
-
-        if np.linalg.norm(self.shaft_contact) < 1e-8:
-            # A vertical hit direction permits any horizontal shaft direction
-            self.shaft_contact = np.array([1.0, 0.0, 0.0])
-
-        self.shaft_contact /= np.linalg.norm(self.shaft_contact)
-
-        # Select the sign that points outward toward the contact region.
-        h_ready = p_ready - R_ready @ np.array([0.0, 0.0, self.contact_distance])
-
-        if self.shaft_contact @ (self.pcontact - h_ready) < 0.0:
-            self.shaft_contact *= -1.0
-
-        # Backward and slightly upward relative to the loaded torso
-        _, Rbody, _, _ = self.torsochain.fkin(self.qready[self.activeindex[:3]])
-
-        self.shaft_guide = -Rbody[:, 0] + 0.25 * Rbody[:, 2]
-        self.shaft_guide /= np.linalg.norm(self.shaft_guide)
-
-        # Place the sweet spot behind the ready grip
-        self.pguide = h_ready + self.contact_distance * self.shaft_guide
-
-        # Shared velocity through the guide point
-        self.vguide = (self.pcontact - self.pstart) / self.Tcontact
 
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
@@ -317,6 +311,36 @@ class TrajectoryNode(Node):
         JL[:, self.leftcolumns] = np.vstack((JvL, JwL))
         
         return pR, RR, JR, pL, RL, JL 
+       
+    def sweetspot_reference(self, t):
+        '''
+        Helper function to sweep the sweet spot around the pelvis and through contact
+        '''
+        t = np.clip(t, 0.0, self.Tcontact)
+
+        angle, angledot = spline5(t, self.Tcontact, self.angle_start, self.angle_contact, 0.0, self.angle_velocity_contact, 0.0, 0.0)
+
+        # Begin with an angular sweep, keeping the initial radius.
+        if t < self.Tradius:
+            radius = self.radius_start
+            radiusdot = 0.0
+        else:
+            radius, radiusdot = spline5(t - self.Tradius, self.Tcontact - self.Tradius, self.radius_start, self.radius_contact, 0.0, self.radius_velocity_contact, 0.0, 0.0)
+
+        height, heightdot = spline5(t, self.Tcontact, self.pstart[2], self.pcontact[2], 0.0, self.vcontact[2], 0.0, 0.0)
+
+        c = np.cos(float(angle))
+        s = np.sin(float(angle))
+
+        pd = np.array([radius * c, radius * s, height])
+
+        vd = np.array([
+            radiusdot * c - radius * s * angledot,
+            radiusdot * s + radius * c * angledot,
+            heightdot
+        ])
+
+        return pd, vd
 
     def solve_ik(self, J, xr, qa):
         '''
@@ -386,16 +410,9 @@ class TrajectoryNode(Node):
 
     def shaft_reference(self, t):
         '''
-        Helper to make the barrel trail behind the body and then rotate toward contact
+        Guide the shaft while primary position task supplies sweep 
         '''
-        if t < self.Tguide:
-            return self.shaft_segment(t, self.Tguide, self.shaft_ready, self.shaft_guide)
-
-        elif t < self.Tshaft:
-            return self.shaft_segment(t - self.Tguide, self.Tshaft - self.Tguide, self.shaft_guide, self.shaft_contact, long_way = True)
-
-        else:
-            return self.shaft_contact.copy(), np.zeros(3)
+        return self.shaft_segment(t, self.Tshaft, self.shaft_ready, self.shaft_contact, long_way=False)
 
 
     def add_orientation(self, J, JR, RR, qa, qdot, t):
@@ -589,12 +606,7 @@ class TrajectoryNode(Node):
 
             if self.t < t2: 
                 # Phase 2 (ready --> contact)
-                if t < self.Tguide:
-                    # Move the barrel behind the ready grip
-                    pd, vd = spline5(t, self.Tguide, self.pstart, self.pguide, zero, self.vguide, zero, zero)
-                else:
-                    # Sweep from the guide point through contact
-                    pd, vd = spline5(t - self.Tguide, self.Tcontact - self.Tguide, self.pguide, self.pcontact, self.vguide, self.vcontact, zero, zero)
+                pd, vd = self.sweetspot_reference(t)
             
             elif self.t < t3:
                 pd, vd = spline5(self.t - t2, self.Tstop, self.pcontact, self.pstop, self.vcontact, zero, zero, zero)
