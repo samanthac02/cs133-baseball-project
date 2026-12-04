@@ -224,14 +224,14 @@ class TrajectoryNode(Node):
         self.gamma = 0.01
 
         # Low priority orientation task
-        self.use_orientation = True
+        self.use_posture = True
         self.lam_orientation = 2.0
         self.orientation_tolerance = np.radians(5.0)
 
         speed = np.linalg.norm(self.vcontact)
         self.hit_direction = self.vcontact / speed
         
-        p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qread[self.activeindex])
+        p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qready[self.activeindex])
         self.shaft_ready = R_ready[:, 2].copy()
         up = np.array([0.0, 0.0, 1.0])
         self.shaft_contact = np.cross(self.hit_direction, up)
@@ -248,17 +248,22 @@ class TrajectoryNode(Node):
         if self.shaft_contact @ (self.pcontact - h_ready) < 0.0:
             self.shaft_contact *= -1.0
 
-        # # Backward and slightly upward relative to the loaded torso
-        # _, Rbody, _, _ = self.torsochain.fkin(self.qready[self.activeindex[:3]])
+        # Ready grip position expressed relative to the torso.
+        pbody, Rbody, _, _ = self.torsochain.fkin(self.qready[self.activeindex[:3]])
 
-        # self.shaft_guide = -Rbody[:, 0] + 0.25 * Rbody[:, 2]
-        # self.shaft_guide /= np.linalg.norm(self.shaft_guide)
+        self.hready_body = Rbody.T @ (h_ready - pbody)
 
-        # # Place the sweet spot behind the ready grip
-        # self.pguide = h_ready + self.contact_distance * self.shaft_guide
+        # Preferred grip position in front of the chest
+        self.hchest_body = self.hready_body.copy()
+        self.hchest_body[0] = max(self.hchest_body[0], 0.32)
+        self.hchest_body[2] = max(self.hchest_body[2], 0.20)
 
-        # # Shared velocity through the guide point
-        # self.vguide = (self.pcontact - self.pstart) / self.Tcontact
+        self.lam_hand = 3.0
+        self.Tchest = 0.25 * self.Tcontact
+
+        # Prefer the chest position early, then prioritize contact orientation.
+        self.Thandoff_start = 0.35 * self.Tcontact
+        self.Thandoff_end = 0.70 * self.Tcontact
 
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
@@ -447,45 +452,78 @@ class TrajectoryNode(Node):
         return self.shaft_segment(t, self.Tshaft, self.shaft_ready, self.shaft_contact, long_way=False)
 
 
-    def add_orientation(self, J, JR, RR, qa, qdot, t):
+    def add_posture(self, J, pR, JR, RR, qa, qdot, t):
         '''
-        Helper function to guide shaft using freedoms left
+        Prefer hands in front of the torso early, then contact orientation
+        Preserve the primary sweet-spot and two-hand grip task velocity
         '''
-        desired_axis, desired_angular_velocity = self.shaft_reference(t)
 
+        # Smoothly move the preferred grip location toward the chest.
+        hbody, hbodydot = goto5(np.clip(t, 0.0, self.Tchest), self.Tchest, self.hready_body, self.hchest_body)
+
+        pbody, Rbody, Jvbody, Jwbody = self.torsochain.fkin(qa[:3])
+
+        target_offset = Rbody @ hbody
+        htarget = pbody + target_offset
+
+        # Actual right grip position and its Jacobian
+        bat_offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+
+        hactual = pR - bat_offset
+        Jhand = JR[:3] + self.skew(bat_offset) @ JR[3:]
+
+        # Jacobian of the chest target as the torso moves
+        Jtarget = np.zeros((3, len(qa)))
+        Jtarget[:, :3] = Jvbody - self.skew(target_offset) @ Jwbody
+
+        Jhand_relative = Jhand - Jtarget
+
+        hand_rate = (
+            Rbody @ hbodydot
+            + self.lam_hand * (htarget - hactual)
+        )
+
+        # Contact shaft direction, leaving shaft roll free
         bat_axis = RR[:, 2]
-        error = np.cross(bat_axis, desired_axis)
-
-        angular_reference = desired_angular_velocity + self.lam_orientation * error
-
-        # Control only angular components perpendicular to the actual shaft
         E = RR[:, :2]
+
         Jorientation = E.T @ JR[3:]
-        orientation_rate = E.T @ angular_reference
+        orientation_rate = E.T @ (
+            self.lam_orientation * np.cross(bat_axis, self.shaft_contact)
+        )
+
+        # Blend from the hand preference into the contact orientation
+        blend, _ = goto5(np.clip(t - self.Thandoff_start, 0.0, self.Thandoff_end - self.Thandoff_start), self.Thandoff_end - self.Thandoff_start, 0.0, 1.0)
+
+        hand_weight = 1.0 - float(blend)
+        orientation_weight = float(blend)
+
+        # Divide the hand task by bat length to give comparable scaling.
+        Jsecondary = np.vstack((hand_weight * Jhand_relative / self.contact_distance, orientation_weight * Jorientation))
+
+        secondary_rate = np.concatenate((hand_weight * hand_rate / self.contact_distance, orientation_weight * orientation_rate))
 
         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
 
-        # Use joints with remaining velocity freedom.
         free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
 
         if not np.any(free):
             return qdot
 
-        # preserve the existing primary task velocity
+        # Apply the preference within the primary task's null space
         Jfree = J[:, free]
         N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
 
-        # Solve the two orientation components within  null space
-        projected = Jorientation[:, free] @ N
-        remaining_rate = orientation_rate - Jorientation @ qdot
+        projected = Jsecondary[:, free] @ N
+        remaining_rate = secondary_rate - Jsecondary @ qdot
 
-        A = projected @ projected.T + self.gamma**2 * np.eye(2)
+        A = projected @ projected.T + self.gamma**2 * np.eye(len(secondary_rate))
 
         correction = np.zeros(len(qa))
         correction[free] = N @ projected.T @ np.linalg.solve(A, remaining_rate)
 
-        # Reduce only the orientation correction when approaching a bound
+        # Keep the added correction within the available joint bounds
         fraction = 1.0
 
         for i in range(len(qa)):
@@ -500,7 +538,6 @@ class TrajectoryNode(Node):
             fraction *= 0.99
 
         return qdot + fraction * correction
-
     
     def publish_contact_target(self):
         '''
@@ -667,8 +704,8 @@ class TrajectoryNode(Node):
             qadot, limited = self.solve_ik(J, xr, qa)
 
             # Use remaining freedoms to make the shaft perpendicular to desired striking direction
-            if self.use_orientation:
-                qadot = self.add_orientation(J, JR, RR, qa, qadot, t)
+            if self.use_posture:
+                qadot = self.add_posture(J, JR, RR, qa, qadot, t)
 
             if limited and self.t - self.last_limit_warning >= 1.0:
                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
