@@ -936,7 +936,7 @@ class TrajectoryNode(Node):
                 qadot, limited = self.solve_ik(J, xr, qa)
                 # Use remaining freedoms to make the shaft perpendicular to desired striking direction
                 if self.use_posture: 
-                    qadot = self.add_posture(J, pR, RR, qa, qadot, t)
+                    qadot = self.add_posture(J, pR, JR, RR, qa, qadot, t)
             else: 
                 if not self.follow_initialized:
                     self.stop('Follow-through requires a captured contact state')
