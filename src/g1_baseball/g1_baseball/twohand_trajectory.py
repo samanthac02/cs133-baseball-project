@@ -187,10 +187,13 @@ class TrajectoryNode(Node):
         # Added for follow through
         self.Textend = 1.2
         self.Troll = 0.8
+        self.Twaist = self.Textend + self.Troll
         self.Twrap = 1.8
         self.Tfollow = self.Textend + self.Troll + self.Twrap
         self.Tentry = 0.25
         self.follow_initialized = False
+        self.waist_finish = None    # UPDATEE
+        self.follow_waist_command = None   
 
         self.h_extend = np.array([0.48, -0.02, 0.18])
         self.h_roll = np.array([0.46, 0.06, 0.22])
@@ -406,7 +409,7 @@ class TrajectoryNode(Node):
 
         return pd, vd
 
-    def solve_ik(self, J, xr, qa):
+    def solve_ik(self, J, xr, qa, waist_velocity = None):
         '''
         Helper function to resolve damped IK when a bound is reached
         '''
@@ -415,6 +418,11 @@ class TrajectoryNode(Node):
 
         qdot = np.zeros(len(qa))
         free = np.ones(len(qa), dtype=bool)
+
+        if waist_velocity is not None:
+            qdot[:3] = waist_velocity
+            free[:3] = False
+
         limited = False
 
         for _ in range(len(qa) + 1):
@@ -637,6 +645,19 @@ class TrajectoryNode(Node):
         '''
         Snapshot the actual contact state
         '''
+        self.follow_waist_start = qa[:3].copy()
+        self.follow_waist_rate = qdot[:3].copy()
+
+        if self.waist_finish is None:
+            self.follow_waist_end = self.follow_waist_start.copy()
+        else:
+            self.follow_waist_end = np.asarray(self.waist_finish, dtype=float).copy()
+
+        degrees = np.degrees(self.follow_waist_start)
+
+        # DELETE AFTER USE
+        self.get_logger().info('Reference contact waist [yaw, roll, pitch, deg]: ' + np.array2string(degrees, precision=4))
+
         pR, RR, JR, _, _, _ = self.both_fkin(qa)
         pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
         offset = RR @ np.array([0.0, 0.0, self.contact_distance])
@@ -684,6 +705,16 @@ class TrajectoryNode(Node):
         self.follow_initialized = True
         self.get_logger().info('Starting independent follow-through')
 
+    def waist_reference(self, t):
+        '''
+        Joint spline from actual contact waist state to the common endpoint.
+        '''
+        if t >= self.Twaist:
+            return self.follow_waist_end.copy(), np.zeros(3)
+        zero = np.zeros(3)
+
+        return spline5(max(t, 0.0), self.Twaist, self.follow_waist_start, self.follow_waist_end, self.follow_waist_rate, zero, zero, zero)
+
     def follow_spline(self, t, points, velocities):
         '''
         Connected quintics with shared velocities and zero acceleration
@@ -700,6 +731,26 @@ class TrajectoryNode(Node):
         return spline5(t - times[i], times[i + 1] - times[i], points[i], points[i + 1], velocities[i], velocities[i + 1], zero, zero)
 
     def follow_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL):
+
+        # Position to publish at the end of this integration step
+        waist_command, _ = self.waist_reference(t + self.dt)
+        waist_velocity = (waist_command - qa[:3]) / self.dt
+
+        waist_indices = self.activeindex[:3]
+
+        invalid_waist = (
+            not np.all(np.isfinite(waist_command))
+            or np.any(waist_command < self.qmin[waist_indices])
+            or np.any(waist_command > self.qmax[waist_indices])
+            or np.any(np.abs(waist_velocity) > self.qspeed[waist_indices] + 1e-8)
+        )
+
+        if invalid_waist:
+            self.stop('Waist follow-through spline exceeds URDF limits; adjust its target or duration')
+            return np.zeros(len(qa)), True
+
+        self.follow_waist_command = waist_command.copy()
+
         hB, vhB = self.follow_spline(t, self.follow_h, self.follow_hdot)
         angles, rates = self.follow_spline(t, self.follow_angles, self.follow_rates)
         elbows, elbow_rates = self.follow_spline(t, self.follow_elbows, self.follow_elbow_rates)
@@ -716,7 +767,7 @@ class TrajectoryNode(Node):
         J = np.vstack((Jhand - Jtarget, Jgrip, Jrelative))
         hand_rate = RT @ vhB + self.lam * (pT + target_offset - h)
         xr = np.concatenate((hand_rate, self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
-        qdot, limited = self.solve_ik(J, xr, qa)
+        qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
 
         # Full relative grip orientation: roll at extension, then wrap upward
         a, b, c = angles
@@ -740,6 +791,9 @@ class TrajectoryNode(Node):
 
         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
+        # Secondary tasks must preserve the specified waist motion.
+        lower[:3] = waist_velocity
+        upper[:3] = waist_velocity
         free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
         if np.any(free):
             Jfree = J[:, free]
@@ -759,13 +813,11 @@ class TrajectoryNode(Node):
                 fraction *= 0.99
             qdot += fraction * correction
 
-        if self.use_upright:
-            qdot = self.add_upright(np.vstack((J, Jsecondary)), qa, qdot)
-
         # Match the incoming joint velocity, then smoothly hand over control
         blend, _ = goto5(np.clip(t, 0.0, self.Tentry), self.Tentry, 0.0, 1.0)
         entry = np.clip(self.follow_entry_velocity, lower, upper)
         qdot = (1.0 - float(blend)) * entry + float(blend) * qdot
+        qdot[:3] = waist_velocity
         return qdot, limited
 
     
@@ -942,6 +994,8 @@ class TrajectoryNode(Node):
                     self.stop('Follow-through requires a captured contact state')
                     return
                 qadot, limited = self.follow_command(self.t - t2, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL)
+                if self.future.done(): 
+                    return
 
             if limited and self.t - self.last_limit_warning >= 1.0:
                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
@@ -957,6 +1011,9 @@ class TrajectoryNode(Node):
             qc[self.activeindex] = qa + self.dt * qadot
 
             qc[self.activeindex] = np.clip(qc[self.activeindex], self.qmin[self.activeindex], self.qmax[self.activeindex])
+            # Only the post-contact controller supplies this waist command
+            if self.t > t2 + 1e-9:
+                qc[self.activeindex[:3]] = self.follow_waist_command
             qcdot = np.zeros(self.N)
             qcdot[self.activeindex] = (qc[self.activeindex] - qa) / self.dt
 
