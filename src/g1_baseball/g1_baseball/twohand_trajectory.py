@@ -24,7 +24,7 @@ from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
 
 from ament_index_python.packages import get_package_share_directory
-from hw5code.KinematicChain import KinematicChain
+from g1_baseball.KinematicChain import KinematicChain
 from utils.TransformHelpers import *
 from utils.TrajectoryUtils import *
 
@@ -655,7 +655,7 @@ if __name__ == "__main__":
 # from visualization_msgs.msg import Marker
 # from ament_index_python.packages import get_package_share_directory
 
-# from hw5code.KinematicChain import KinematicChain
+# from g1_baseball.KinematicChain import KinematicChain
 # from utils.TransformHelpers import ep, eR
 # from utils.TrajectoryUtils import goto5, spline5
 

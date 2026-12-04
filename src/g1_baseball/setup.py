@@ -33,6 +33,8 @@ setup(
     license='TODO: License declaration',
     entry_points={
         'console_scripts': [
+            'baseball_sim = g1_baseball.baseball_sim:main',
+            'swing_reachability = g1_baseball.swing_reachability:main',
             'trajectory = g1_baseball.trajectory:main',
             'twohand_trajectory = g1_baseball.twohand_trajectory:main'
         ],
