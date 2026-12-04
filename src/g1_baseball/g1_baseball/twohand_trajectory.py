@@ -199,7 +199,7 @@ class TrajectoryNode(Node):
         radius = pflat - center
 
         # initial contact and finish positions
-        self.pcontact = np.array([0.592, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
+        self.pcontact = np.array([0.692, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
         # Center on the tilted rotation axis at the contact point's height along that axis
         center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
@@ -227,7 +227,7 @@ class TrajectoryNode(Node):
         self.sweep_angle = np.radians(60.0)
         # speed = np.linalg.norm(self.vcontact)
         # tangent = self.vcontact / speed
-        normal = np.array([0.0, 0.0, 1.0]) - np.dot(np.array([0.0, 0.0, 1.0]), tangent) * tangent # Sweep plane normal should be perpendicualr to contact velocity
+        # normal = np.array([0.0, 0.0, 1.0]) - np.dot(np.array([0.0, 0.0, 1.0]), tangent) * tangent # Sweep plane normal should be perpendicualr to contact velocity
         # self.path_normal = - normal / np.linalg.norm(normal)
         # radial = np.cross(tangent, self.path_normal)
         # self.path_center = self.pcontact - self.sweep_radius * radial
