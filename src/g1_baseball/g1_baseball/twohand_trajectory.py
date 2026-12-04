@@ -197,6 +197,7 @@ class TrajectoryNode(Node):
 
         # Arm wrapping during follow-through
         self.Twrist_roll = self.Troll
+        self.Twrist_roll_overlap = 0.20
         self.Twrist_yaw = 0.5 * self.Twrap
         self.Telbow_bend = 0.5 * self.Twrap
         self.joint_wrap_changes = [
@@ -918,7 +919,11 @@ class TrajectoryNode(Node):
         if not self.joint_wrap_initialized:
             self.initialize_joint_wrap(t, qa)
 
-        if t - self.joint_wrap_start > self.Twrist_roll + 1e-9:
+        elapsed = t - self.joint_wrap_start
+        overlap_start = self.Twrist_roll - self.Troll_wrap_overlap
+
+        # After the overlap, use only the task-space controller
+        if elapsed >= self.Twrist_roll:
             return self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
 
         qreference, qreference_dot = self.joint_wrap_reference(t - self.joint_wrap_start)
@@ -968,6 +973,15 @@ class TrajectoryNode(Node):
                 fraction *= 0.99
 
             qdot += fraction * correction
+
+        # Begin the task-space wrap before the wrist roll finishes
+        if elapsed >= overlap_start - 1e-9:
+            task_qdot, task_limited = self.task_wrap_command(t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity)
+            blend, _ = goto5(np.clip(elapsed - overlap_start, 0.0, self.Troll_wrap_overlap), self.Troll_wrap_overlap, 0.0, 1.0)
+            blend = float(np.clip(blend, 0.0, 1.0))
+
+            qdot = (1.0 - blend) * qdot + blend * task_qdot
+            limited = limited or task_limited
 
         qdot[:3] = waist_velocity
         self.last_follow_velocity = qdot.copy()
