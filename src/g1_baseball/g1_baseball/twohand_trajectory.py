@@ -158,21 +158,29 @@ class TrajectoryNode(Node):
         # Compute the matched starting pose for the Cartesian swing.
         self.qa_ready = self.qready[self.activeindex].copy()
 
-        pR, RR, _, pL, RL, _ = self.both_fkin(self.qa_ready)
+        pR, RR, _, _, _, _ = self.both_fkin(self.qa_ready)
+        pT, RT, _, _, _, _ = self.torsochain.fkin(self.qa_ready[:3])
 
-        self.pstart = pR.copy()
-        self.Rstart = RR.copy()
+        self.Rready_body = RT.T @ RR
+        self.hready_body = RT.T @ (pR - RR @ np.array([0.0, 0.0, self.contact_distance]) - pT)
+        self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
 
-        self.plane_tilt = np.radians(10.0)
-        self.swing_normal = self.Rstart @ Rotx(self.plane_tilt) @ np.array([0.0, 0.0, 1.0])
-        self.swing_normal /= np.linalg.norm(self.swing_normal)
+        # self.pstart = pR.copy()
+        # self.Rstart = RR.copy()
 
-        self.beta_contact = pi/2 + self.plane_tilt
-        self.betadot_contact = np.radians(5.0)
+        # self.plane_tilt = np.radians(10.0)
+        # self.swing_normal = self.Rstart @ Rotx(self.plane_tilt) @ np.array([0.0, 0.0, 1.0])
+        # self.swing_normal /= np.linalg.norm(self.swing_normal)
+
+        # self.beta_contact = pi/2 + self.plane_tilt
+        # self.betadot_contact = np.radians(5.0)
 
         # Phase durations.
         self.Tready = 4.0
-        self.Tcontact = 3.0
+        self.Tflatten = 2.0
+        self.Tsweep = 3.0
+        self.Tcontact = self.Tflatten + self.Tsweep
+
         self.Textend = 1.2
         self.Troll = 1.0
         self.Twrap = 1.8
@@ -181,78 +189,94 @@ class TrajectoryNode(Node):
 
         self.follow_initialized = False
 
-        # Swing should become flat 80% of the way to contact position
-        self.flatten_angle = pi/2   
+        # Explicit waist motion
+        self.waist_loaded = self.qa_ready[:3].copy()
+        self.waist_contact = self.waist_loaded.copy()
+        self.waist_contact[0] = np.radians(20.0)
 
-        # Sweep angles to choose initial endpoint pose
-        self.theta_contact = np.radians(40.0)
+        self.waist_finish = self.waist_contact.copy()
+        self.waist_finish[0] = np.radians(55.0)
 
-        self.bat_offset = np.array([0.0, 0.0, self.contact_distance])
 
-        Rflat = self.Rstart @ Rotx(self.flatten_angle)
-        hstart = self.pstart - self.Rstart @ self.bat_offset
-        hflat = hstart + np.array([0.0, 0.0, -0.07])
-        pflat = hflat + Rflat @ self.bat_offset
+        # # Swing should become flat 80% of the way to contact position
+        # self.flatten_angle = pi/2   
 
-        # Center of the horizontal swing arc
-        center = np.array([0.0, 0.0, pflat[2]])
-        radius = pflat - center
+        # # Sweep angles to choose initial endpoint pose
+        # self.theta_contact = np.radians(40.0)
+
+
+        # Rflat = self.Rstart @ Rotx(self.flatten_angle)
+        # hstart = self.pstart - self.Rstart @ self.bat_offset
+        # hflat = hstart + np.array([0.0, 0.0, -0.07])
+        # pflat = hflat + Rflat @ self.bat_offset
+
+        # # Center of the horizontal swing arc
+        # center = np.array([0.0, 0.0, pflat[2]])
+        # radius = pflat - center
 
         # initial contact and finish positions
         self.pcontact = np.array([0.692, 0.1, 0.104]) # center + Rotz(self.theta_contact) @ radius       # CHANGEABLE PARAMETER
 
-        # Center on the tilted rotation axis at the contact point's height along that axis
-        center = self.swing_normal * np.dot(self.swing_normal, self.pcontact)
-        radius_contact = self.pcontact - center
-        radius_length = np.linalg.norm(radius_contact)
-
-        if radius_length < 1e-6:
-            raise ValueError("Contact point is too close to the swing axis")
-
-        # Contact velocity tangent to the tilted reference arc.
-        # direction = np.cross(self.swing_normal, radius_contact)
-        # direction /= np.linalg.norm(direction)
+        ez = np.array([0.0, 0.0, 1.0])
+        radius = np.linalg.norm(self.pcontact[:2])
+        tangent = np.cross(ez, self.pcontact) / radius
 
         self.contact_speed = 0.15
         launch_angle = np.radians(25.0)
-        self.vcontact = self.contact_speed * np.array([cos(launch_angle), 0.0, sin(launch_angle)]) # self.contact_speed * direction    # CHANGEABLE PARAMETER
+        self.vcontact = self.contact_speed * (cos(launch_angle) * tangent + sin(launch_angle) * ez) # self.contact_speed * direction    # CHANGEABLE PARAMETER
+        
+        # Waist yaw supplies the horizontal contact speed
+        self.waist_contact_rate = (self.contact_speed * cos(launch_angle) / radius)
+        self.waist_contact_velocity = np.array([self.waist_contact_rate, 0.0, 0.0])
+        pTc, RTc, JvTc, JwTc = self.torsochain.fkin(self.waist_contact)
 
-        # ---- Divide ready --> contact into setup and sweep ---- 
-        self.Tflatten = 1.5
-        self.Tsweep = self.Tcontact - self.Tflatten
+        vTc = JvTc @ self.waist_contact_velocity
+        wTc = JwTc @ self.waist_contact_velocity
 
-        self.beta_flat = pi/2
+        self.pcontact_body = RTc.T @ (self.pcontact - pTc)
 
-        self.sweep_radius = 0.30    # Shape of the sweet-spot path
-        self.sweep_angle = np.radians(60.0)
-        # speed = np.linalg.norm(self.vcontact)
-        # tangent = self.vcontact / speed
-        # normal = np.array([0.0, 0.0, 1.0]) - np.dot(np.array([0.0, 0.0, 1.0]), tangent) * tangent # Sweep plane normal should be perpendicualr to contact velocity
-        # self.path_normal = - normal / np.linalg.norm(normal)
-        # radial = np.cross(tangent, self.path_normal)
-        # self.path_center = self.pcontact - self.sweep_radius * radial
+        # Contact bat direction (CHECK)
+        grip_guess = np.array([0.25, -0.06, 0.12])
 
-        # work backwards around the arc to obtain sweep start
-        # self.path_rstart = Rotn(self.path_normal, -self.sweep_angle) @ (self.sweep_radius * radial)
-        # self.psweep_start = self.path_center + self.path_rstart
-        # self.phidot_contact = speed / self.sweep_radius
-        # self.beta_flat = self.beta_contact
-        Rflat = self.Rstart @ Rotx(self.beta_flat)
-        # self.hsweep_start = self.psweep_start - Rflat @ self.bat_offset # Required grip position at beginning of sweep 
+        bat_direction = self.pcontact_body - grip_guess
+        bat_direction /= np.linalg.norm(bat_direction)
 
-        # orientation sweep velocity at contact
-        self.omega_contact = np.radians(15.0) # (self.theta_contact / self.sweep_angle) * self.phidot_contact
-        self.betadot_contact = 0.0
-        # -----------------------------------------------------------
+        # Rotate the ready bat toward this direction with minimum rotation.
+        ready_direction = self.Rready_body[:, 2]
 
-        self.hstart = self.pstart - self.Rstart @ self.bat_offset
-        Rturn_contact = Rotn(self.swing_normal, self.theta_contact)
-        Rcontact = Rturn_contact @ self.Rstart @ Rotx(self.beta_contact)
-        wcontact = self.omega_contact * self.swing_normal
+        axis = np.cross(ready_direction, bat_direction)
+        axis_length = np.linalg.norm(axis)
+        dot = np.clip(np.dot(ready_direction, bat_direction), -1.0, 1.0)
+        if axis_length > 1e-8:
+            axis /= axis_length
+            angle = atan2(axis_length, dot)
+            Q = Rotn(axis, angle)
+        elif dot > 0.0:
+            Q = np.eye(3)
+        else:
+            raise ValueError("Choose a different contact bat direction")
 
+        self.Rcontact_body = Q @ self.Rready_body
+        self.hcontact_body = self.pcontact_body - self.Rcontact_body @ self.bat_offset
+
+        self.vcontact_body = RTc.T @ (self.vcontact- vTc - np.cross(wTc, self.pcontact - pTc))
+        self.prepare_axis = axis if axis_length > 1e-8 else ez
+        self.prepare_angle = angle if axis_length > 1e-8 else 0.0
+
+        # World-frame contact boundary conditions for the follow-through
+        Rcontact = RTc @ self.Rcontact_body
         contact_offset = Rcontact @ self.bat_offset
+
         self.hcontact = self.pcontact - contact_offset
-        self.vhcontact = self.vcontact - np.cross(wcontact, contact_offset)
+        self.vhcontact = self.vcontact - np.cross(wTc, contact_offset)
+
+        # Rebase the existing follow-through orientation at contact
+        self.Rstart = Rcontact.copy()
+        self.swing_normal = ez
+        self.theta_contact = 0.0
+        self.beta_contact = 0.0
+        self.omega_contact = self.waist_contact_rate
+        self.betadot_contact = 0.0
 
         # IK parameters.
         self.lam = 20.0
@@ -443,8 +467,8 @@ class TrajectoryNode(Node):
         self.rhofollow = np.radians(np.array([0.0, 0.0, 45.0, 60.0]))
 
         # Preferred elbow motion: extend within the joint limits, then bend for the finish.
-        elbows = qa[self.elbowcolumns].copy()
-        self.elbowfollow = np.array([elbows, np.radians([-45.0, -45.0]), np.radians([-45.0, -45.0]), np.radians([25.0, 35.0])])
+        # elbows = qa[self.elbowcolumns].copy()
+        self.elbowfollow = np.radians(np.array([0.0, 0.0, -10.0, -65.0]))  # CHECK np.array([elbows, np.radians([-45.0, -45.0]), np.radians([-45.0, -45.0]), np.radians([25.0, 35.0])])
 
         self.follow_initialized = True
 
@@ -477,6 +501,56 @@ class TrajectoryNode(Node):
         zero = np.zeros_like(points[0], dtype=float)
 
         return spline5(localtime, durations[i], points[i], points[i + 1], velocities[i], velocities[i + 1], zero, zero)
+
+        
+    def swing_reference(self, t):
+        '''
+        Helper function to get desired preparation and waist-driven swing
+        '''
+        if t < self.Tflatten:
+            # Position and lower the bat relative to the loaded torso
+            qw = self.waist_loaded.copy()
+            qwdot = np.zeros(3)
+
+            hB, hBdot = goto5(t, self.Tflatten, self.hready_body, self.hcontact_body)
+
+            angle, angledot = goto5(t, self.Tflatten, 0.0, self.prepare_angle)
+
+            RB = Rotn(self.prepare_axis, float(angle)) @ self.Rready_body
+
+            wB = float(angledot) * self.prepare_axis
+
+            offset = RB @ self.bat_offset
+            pB = hB + offset
+            vB = hBdot + np.cross(wB, offset)
+
+        else:
+            # Turn the waist with the bat positioned relative to the torso.
+            tswing = t - self.Tflatten
+
+            qw, qwdot = spline5(tswing, self.Tsweep, self.waist_loaded, self.waist_contact, np.zeros(3), self.waist_contact_velocity, np.zeros(3), np.zeros(3))
+
+            # The spline adds the residual arm velocity needed at contact.
+            pB, vB = spline5(tswing, self.Tsweep, self.pcontact_body, self.pcontact_body, np.zeros(3), self.vcontact_body, np.zeros(3), np.zeros(3))
+
+            RB = self.Rcontact_body
+            wB = np.zeros(3)
+
+        # Transform the torso-relative motion into pelvis coordinates.
+        pT, RT, JvT, JwT = self.torsochain.fkin(qw)
+
+        vT = JvT @ qwdot
+        wT = JwT @ qwdot
+
+        offset = RT @ pB
+
+        pd = pT + offset
+        vd = vT + np.cross(wT, offset) + RT @ vB
+
+        Rd = RT @ RB
+        wd = wT + RT @ wB
+
+        return pd, Rd, vd, wd, qw, qwdot
 
     
     def publish_contact_target(self):
@@ -560,23 +634,7 @@ class TrajectoryNode(Node):
 
             if t < self.Tcontact: 
                 # Phase 2 (ready --> contact)
-                rho, rhodot = 0.0, 0.0
-
-                if t < self.Tflatten: 
-                    # Flatten bat and move to sweep start 
-                    hd = self.hstart.copy()
-                    hdot = np.zeros(3)
-                    beta, betadot = goto5(t, self.Tflatten, 0.0, self.beta_flat)
-
-                    theta, thetadot = 0.0, 0.0
-
-                else:
-                    # Sweep through contact
-                    tsweep = t - self.Tflatten
-
-                    hd, hdot = spline5(tsweep, self.Tsweep, self.hstart, self.hcontact, np.zeros(3), self.vhcontact, np.zeros(3), np.zeros(3))
-                    theta, thetadot = spline5(tsweep, self.Tsweep, 0.0, self.theta_contact, 0.0, self.omega_contact, 0.0, 0.0)
-                    beta, betadot = spline5(tsweep, self.Tsweep, self.beta_flat, self.beta_contact, 0.0, self.betadot_contact, 0.0, 0.0)
+                pd, Rd, vd, wd, qw, qwdot = self.swing_reference(t)
 
             else: 
                 # Phase 3 (contact --> follow through)
@@ -584,6 +642,8 @@ class TrajectoryNode(Node):
                     self.initialize_follow()
 
                 tfollow = t - self.Tcontact
+
+                qw, qwdot = spline5(tfollow, self.Tfollow, self.waist_contact, self.waist_finish, self.waist_contact_velocity, np.zeros(3), np.zeros(3), np.zeros(3))
 
                 hd, hdot = self.follow_spline(tfollow, self.hfollow, self.vhcontact)
                 theta, thetadot = self.follow_spline(tfollow, self.thetafollow, self.omega_contact)
@@ -593,23 +653,23 @@ class TrajectoryNode(Node):
                 elbow_d, elbow_dot = self.follow_spline(tfollow, self.elbowfollow, np.zeros(2))
 
 
-            theta = float(theta)
-            thetadot = float(thetadot)
+                theta = float(theta)
+                thetadot = float(thetadot)
 
-            beta = float(beta)
-            betadot = float(betadot)
+                beta = float(beta)
+                betadot = float(betadot)
 
-            rho = float(rho)
-            rhodot = float(rhodot)
+                rho = float(rho)
+                rhodot = float(rhodot)
 
-            Rturn = Rotn(self.swing_normal, theta)
-            Rtilt = Rturn @ self.Rstart @ Rotx(beta)
-            Rd = Rtilt @ Rotz(rho)
-            wd = thetadot * self.swing_normal + betadot * (Rturn @ self.Rstart @ np.array([1.0, 0.0, 0.0])) + rhodot * (Rtilt @ np.array([0.0, 0.0, 1.0]))
-            
-            barrel_offset = Rd @ self.bat_offset
-            pd = hd + barrel_offset
-            vd = hdot + np.cross(wd, barrel_offset)
+                Rturn = Rotn(self.swing_normal, theta)
+                Rtilt = Rturn @ self.Rstart @ Rotx(beta)
+                Rd = Rtilt @ Rotz(rho)
+                wd = thetadot * self.swing_normal + betadot * (Rturn @ self.Rstart @ np.array([1.0, 0.0, 0.0])) + rhodot * (Rtilt[:, 2])
+                
+                barrel_offset = Rd @ self.bat_offset
+                pd = hd + barrel_offset
+                vd = hdot + np.cross(wd, barrel_offset)
 
             # Left grip relative to right
             offset = Rd @ self.left_offset
@@ -623,6 +683,8 @@ class TrajectoryNode(Node):
 
             # Current active joint configuration.
             qa = self.qc[self.activeindex].copy()
+
+            qa[:3] = qw # prescribed waist motion
 
             pR, RR, JR, pL, RL, JL = self.both_fkin(qa)  # Using defined helper function
 
@@ -640,8 +702,11 @@ class TrajectoryNode(Node):
             J = np.vstack((JR, JL))
 
             # Scaled damped inverse.
-            Jbar = self.Wtask @ J
-            xrbar = self.Wtask @ xr
+            xr_arms = xr - J[: ,:3] @ qwdot
+
+            # Solve fourteen arm joints
+            Jbar = self.Wtask @ J[:, 3:]
+            xrbar = self.Wtask @ xr_arms
 
             A = Jbar @ self.mobility @ Jbar.T + self.gamma**2 * np.eye(12)
 
@@ -658,9 +723,29 @@ class TrajectoryNode(Node):
                 qdot_secondary[self.elbowcolumns] = (elbow_dot + elbow_gain * (elbow_d - qa[self.elbowcolumns]))
 
             Jplus = np.linalg.pinv(Jbar)
-            N = np.eye(len(self.activenames)) - Jplus @ Jbar
+            N = np.eye(14) - Jplus @ Jbar
 
-            qadot = qadot_primary + N @ qdot_secondary
+            qadot = qadot_primary + N @ qdot_secondary[3:]
+
+            # Reduce the whole arm step if it would cross a physical limit
+            step = self.dt * qarmdot
+            lower = (self.qmin[self.activeindex][3:] + np.radians(0.5))
+            upper = (self.qmax[self.activeindex][3:] - np.radians(0.5))
+
+            fraction = 1.0
+
+            for i in range(14):
+                if step[i] > 0.0:
+                    fraction = min(fraction, (upper[i] - qa[3 + i]) / step[i])
+                elif step[i] < 0.0:
+                    fraction = min(fraction, (lower[i] - qa[3 + i]) / step[i])
+
+            fraction = np.clip(fraction, 0.0, 1.0)
+
+            if fraction < 1.0:
+                qarmdot *= 0.99 * fraction
+
+            qadot = np.concatenate((qwdot, qarmdot))
             
             # ------ Debugger for checking if desired contact point + velo hit (delete afterwards) -----------
             if not self.contact_checked and t >= self.Tcontact:
@@ -705,7 +790,8 @@ class TrajectoryNode(Node):
 
             # Integrate the active joints.
             qc = self.qc.copy()
-            qc[self.activeindex] = qa + self.dt * qadot
+            qc[self.activeindex[:3]] = qw # prescribed waist motion
+            qc[self.activeindex[3:]] = qa[3:] + self.dt * qarmdot
 
             # All other joints remain stationary.
             qcdot = np.zeros(self.N)
