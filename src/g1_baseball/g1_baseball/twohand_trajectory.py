@@ -1003,6 +1003,9 @@ class TrajectoryNode(Node):
         wB = RT.T @ (JR[3:] @ qdot - wT)
         self.task_angle_velocity = self.task_R_start.T @ wB
 
+        # Actual spin about the shaft, relative to the torso
+        self.task_spin_start = self.task_R_start[:, 2] @ wB
+
         # Build an orientation reference that brings the shaft upward/backward
         start_axis = self.task_R_start[:, 2]
         finish_axis = self.shaft_wrap_finish
@@ -1064,6 +1067,10 @@ class TrajectoryNode(Node):
 
         wB = self.task_R_start @ (np.array([ad, 0.0, 0.0]) + Ra @ np.array([0.0, bd, 0.0]) + Rab @ np.array([0.0, 0.0, cd]))
 
+        # Only the perpendicular angular velocity changes shaft direction
+        reference_axis = RB[:, 2]
+        wB = wB - reference_axis * (reference_axis @ wB)
+
         pT, RT, JvT, JwT = self.torsochain.fkin(qa[:3])
 
         # Hand-position task relative to the moving torso
@@ -1089,10 +1096,14 @@ class TrajectoryNode(Node):
         Jshaft = E.T @ (JR[3:] - Jbody)
         shaft_rate = E.T @ (RT @ wB + self.lam_orientation * np.cross(RR[:, 2], desired_axis))
 
-        # Give grip closure more weight in the combined bounded solve
-        J = np.vstack((5.0 * Jgrip, 2.0 * Jrelative, Jhand_relative, self.contact_distance * Jshaft))
+        # Taper incoming shaft spin to zero after the deliberate wrist roll
+        Jspin = RR[:, 2] @ (JR[3:] - Jbody)
+        spin_rate, _ = goto5(np.clip(tau, 0.0, self.Tentry), self.Tentry, self.task_spin_start, 0.0)
 
-        xr = np.concatenate((5.0 * self.lam * grip_error, 2.0 * self.lam * eR(Rgrip_desired, RL), hand_rate, self.contact_distance * shaft_rate))
+        # Give grip closure more weight in the combined bounded solve
+        J = np.vstack((5.0 * Jgrip, 2.0 * Jrelative, Jhand_relative, self.contact_distance * Jshaft, self.contact_distance * Jspin))
+
+        xr = np.concatenate((5.0 * self.lam * grip_error, 2.0 * self.lam * eR(Rgrip_desired, RL), hand_rate, self.contact_distance * shaft_rate, [self.contact_distance * float(spin_rate)]))
 
         qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
 
