@@ -174,7 +174,7 @@ class TrajectoryNode(Node):
         self.Rgrip = RR.T @ RL
 
         # Changeable parameters (will be replaced with baseball)
-        self.pcontact = np.array([0.792, 0.1, 0.104])
+        self.pcontact = np.array([0.792, 0.5, 0.104])
         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
         
         # Phase durations
@@ -705,7 +705,7 @@ class TrajectoryNode(Node):
 
             # Use remaining freedoms to make the shaft perpendicular to desired striking direction
             if self.use_posture:
-                qadot = self.add_posture(J, JR, RR, qa, qadot, t)
+                qadot = self.add_posture(J, pR, JR, RR, qa, qadot, t)
 
             if limited and self.t - self.last_limit_warning >= 1.0:
                 self.get_logger().warn('Physical joint limits are restricting IK; contact may be missed.')
