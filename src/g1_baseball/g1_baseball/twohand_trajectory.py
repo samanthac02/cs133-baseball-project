@@ -189,7 +189,6 @@ class TrajectoryNode(Node):
         # Use one mapped intermediate pose to retain the existing swing shape
         self.use_swing_waypoint = True
         self.Twaypoint = 0.30 * self.Tcontact
-        self.lam_flatten = 0.0
         self.plan_iterations = 300
         self.plan_position_tolerance = 0.001
         self.plan_grip_tolerance = 0.0001
@@ -230,12 +229,6 @@ class TrajectoryNode(Node):
         hready = pR - RR @ np.array([0.0, 0.0, self.contact_distance])
         if self.shaft_contact @ (self.pcontact - hready) < 0.0:
             self.shaft_contact *= -1.0
-        # Flatten in the loaded direction before sweeping toward contact
-        self.shaft_flat = RR[:, 2].copy()
-        self.shaft_flat[2] = 0.0
-        if np.linalg.norm(self.shaft_flat) < 0.1:
-            self.shaft_flat = self.shaft_contact.copy()
-        self.shaft_flat /= np.linalg.norm(self.shaft_flat)
 
         # Retain the chest preference when mapping the Cartesian guide
         pbody, Rbody, _, _ = self.torsochain.fkin(self.qa_ready[:3])
@@ -441,7 +434,7 @@ class TrajectoryNode(Node):
         qdot, _ = self.solve_ik(Jg, grip_rate, qa)
 
         if self.use_swing_waypoint and t <= self.Twaypoint:
-            # Keep the hands near their loaded position while the shaft flattens
+            # Keep the hands near their loaded position
             pbody, Rbody, Jvbody, Jwbody = self.torsochain.fkin(qa[:3])
             target_offset = Rbody @ self.hready_body
             bat_offset = RR @ np.array([0.0, 0.0, self.contact_distance])
@@ -453,12 +446,11 @@ class TrajectoryNode(Node):
             hand_rate = self.lam_hand * (pbody + target_offset - h)
             qdot, _ = self.add_task(Jg, Jhand_relative, hand_rate, qa, qdot)
 
-            # Shaft tilt is free to move the sweet spot during this early stage
+            # Prefer zero shaft tilt velocity during the loaded stage
             E = RR[:, :2]
             Jshaft = E.T @ JR[3:]
-            shaft_rate = E.T @ (self.lam_flatten * np.cross(RR[:, 2], self.shaft_flat))
             Jprimary = np.vstack((Jg, Jhand_relative))
-            return self.add_task(Jprimary, Jshaft, shaft_rate, qa, qdot)[0]
+            return self.add_task(Jprimary, Jshaft, np.zeros(2), qa, qdot)[0]
 
         qdot, _ = self.add_task(Jg, JR[:3], vd + self.lam * (pd - pR), qa, qdot)
         return self.planning_posture(np.vstack((Jg, JR[:3])), qa, qdot, t, pR, RR, JR)
