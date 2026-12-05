@@ -197,7 +197,7 @@ class TrajectoryNode(Node):
 
         # Arm wrapping during follow-through
         self.Twrist_roll = self.Troll
-        self.Twrist_roll_overlap = 0.20
+        self.Troll_wrap_overlap = 0.5
         self.Twrist_yaw = 0.5 * self.Twrap
         self.Telbow_bend = 0.5 * self.Twrap
         self.joint_wrap_changes = [
