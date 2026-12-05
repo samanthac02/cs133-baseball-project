@@ -170,7 +170,7 @@ class TrajectoryNode(Node):
         self.Rgrip = RR.T @ RL
 
         # Changeable parameters (will be replaced with baseball)
-        self.pcontact = np.array([0.792, 0.4, 0.104])
+        self.pcontact = np.array([0.692, 0.4, 0.104])
         self.vcontact = np.array([-0.01703, 0.13487, 0.06339])
         
         # Phase durations
