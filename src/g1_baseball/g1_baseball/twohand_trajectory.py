@@ -188,7 +188,8 @@ class TrajectoryNode(Node):
 
         # Use one mapped intermediate pose to retain the existing swing shape
         self.use_swing_waypoint = True
-        self.Twaypoint = 0.50 * self.Tcontact
+        self.Twaypoint = 0.35 * self.Tcontact
+        self.lam_flatten = 6.0
         self.plan_iterations = 300
         self.plan_position_tolerance = 0.001
         self.plan_grip_tolerance = 0.0001
@@ -229,6 +230,12 @@ class TrajectoryNode(Node):
         hready = pR - RR @ np.array([0.0, 0.0, self.contact_distance])
         if self.shaft_contact @ (self.pcontact - hready) < 0.0:
             self.shaft_contact *= -1.0
+        # Flatten in the loaded direction before sweeping toward contact
+        self.shaft_flat = RR[:, 2].copy()
+        self.shaft_flat[2] = 0.0
+        if np.linalg.norm(self.shaft_flat) < 0.1:
+            self.shaft_flat = self.shaft_contact.copy()
+        self.shaft_flat /= np.linalg.norm(self.shaft_flat)
 
         # Retain the chest preference when mapping the Cartesian guide
         pbody, Rbody, _, _ = self.torsochain.fkin(self.qa_ready[:3])
@@ -432,6 +439,27 @@ class TrajectoryNode(Node):
     def planning_command(self, qa, pd, vd, t):
         Jg, grip_rate, pR, RR, JR, _, _, _ = self.grip_task(qa)
         qdot, _ = self.solve_ik(Jg, grip_rate, qa)
+
+        if self.use_swing_waypoint and t <= self.Twaypoint:
+            # Keep the hands near their loaded position while the shaft flattens
+            pbody, Rbody, Jvbody, Jwbody = self.torsochain.fkin(qa[:3])
+            target_offset = Rbody @ self.hready_body
+            bat_offset = RR @ np.array([0.0, 0.0, self.contact_distance])
+            h = pR - bat_offset
+            Jhand = JR[:3] + self.skew(bat_offset) @ JR[3:]
+            Jtarget = np.zeros((3, len(qa)))
+            Jtarget[:, :3] = Jvbody - self.skew(target_offset) @ Jwbody
+            Jhand_relative = Jhand - Jtarget
+            hand_rate = self.lam_hand * (pbody + target_offset - h)
+            qdot, _ = self.add_task(Jg, Jhand_relative, hand_rate, qa, qdot)
+
+            # Shaft tilt is free to move the sweet spot during this early stage
+            E = RR[:, :2]
+            Jshaft = E.T @ JR[3:]
+            shaft_rate = E.T @ (self.lam_flatten * np.cross(RR[:, 2], self.shaft_flat))
+            Jprimary = np.vstack((Jg, Jhand_relative))
+            return self.add_task(Jprimary, Jshaft, shaft_rate, qa, qdot)[0]
+
         qdot, _ = self.add_task(Jg, JR[:3], vd + self.lam * (pd - pR), qa, qdot)
         return self.planning_posture(np.vstack((Jg, JR[:3])), qa, qdot, t, pR, RR, JR)
 
@@ -441,6 +469,9 @@ class TrajectoryNode(Node):
         qa = self.qa_ready.copy()
         self.qwaypoint = qa.copy()
         self.qdotwaypoint = np.zeros(len(qa))
+        last_valid = qa.copy()
+        last_velocity = np.zeros(len(qa))
+        candidates = [qa.copy()]
         count = int(np.ceil(self.Tcontact / self.dt))
 
         for k in range(count):
@@ -449,39 +480,68 @@ class TrajectoryNode(Node):
             pd, vd = self.sweetspot_reference(t)
             qdot = self.planning_command(qa, pd, vd, t)
             qa = np.clip(qa + step * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
+
+            if self.valid_grip_candidate(qa):
+                candidates.append(qa.copy())
+                last_valid, last_velocity = qa.copy(), qdot.copy()
+
             if t < self.Twaypoint <= t + step + 1e-9:
-                self.qwaypoint = qa.copy()
-                self.qdotwaypoint = qdot.copy()
+                self.qwaypoint = last_valid.copy()
+                self.qdotwaypoint = last_velocity.copy()
 
         # Refine the endpoint with a fixed iteration budget even for unreachable targets
-        best = qa.copy()
-        best_error = np.inf
         for _ in range(self.plan_iterations):
             Jg, _, pR, RR, JR, grip_error, Rdesired, RL = self.grip_task(qa)
             position_error = np.linalg.norm(self.pcontact - pR)
             rotation_error = np.linalg.norm(eR(Rdesired, RL))
             grip_ok = np.linalg.norm(grip_error) <= self.plan_grip_tolerance and rotation_error <= 0.001
-            if grip_ok and position_error < best_error:
-                best, best_error = qa.copy(), position_error
+
+            if self.valid_grip_candidate(qa):
+                candidates.append(qa.copy())
+
             shaft_error = np.arccos(np.clip(RR[:, 2] @ self.shaft_contact, -1.0, 1.0))
             if grip_ok and position_error <= self.plan_position_tolerance and shaft_error <= np.radians(1.0):
-                best = qa.copy()
                 break
+
             qdot = self.planning_command(qa, self.pcontact, np.zeros(3), self.Tcontact)
             qa = np.clip(qa + self.dt * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
 
-        self.qcontact = best
+        # Keep the closest valid candidate from the entire search
+        self.qcontact = self.qa_ready.copy()
+        best_error = np.inf
+        best_shaft_error = np.inf
+
+        for candidate in candidates:
+            if not self.valid_grip_candidate(candidate):
+                continue
+
+            pR, RR, _, _, _, _ = self.both_fkin(candidate)
+            error = np.linalg.norm(pR - self.pcontact)
+            shaft_error = np.arccos(np.clip(RR[:, 2] @ self.shaft_contact, -1.0, 1.0))
+            better = error < best_error
+
+            if max(error, best_error) <= self.plan_position_tolerance:
+                better = shaft_error < best_shaft_error
+
+            if better:
+                self.qcontact, best_error = candidate.copy(), error
+                best_shaft_error = shaft_error
+
+        if not np.isfinite(best_error):
+            self.get_logger().warn('No valid improved endpoint found; executing the ready-endpoint fallback with grip correction')
+
         Jg, _, pR, RR, JR, grip_error, Rdesired, RL = self.grip_task(self.qcontact)
 
         # Contact velocity is tangent to the two-hand grip constraint
         self.qdotcontact, _ = self.solve_ik(Jg, np.zeros(6), self.qcontact)
         self.qdotcontact, _ = self.add_task(Jg, JR[:3], self.vcontact, self.qcontact, self.qdotcontact)
+
         self.get_logger().info(f'Planned contact position error={1000*np.linalg.norm(pR - self.pcontact):.2f} mm')
         self.get_logger().info('Planned contact velocity: ' + np.array2string(JR[:3] @ self.qdotcontact, precision=4))
+
         if np.linalg.norm(pR - self.pcontact) > self.contact_position_tolerance:
             self.get_logger().warn('Target was not reached by the local planner; executing the best grip-preserving endpoint found')
-        if np.linalg.norm(grip_error) > self.grip_position_tolerance or np.linalg.norm(eR(Rdesired, RL)) > self.grip_orientation_tolerance:
-            raise ValueError('Planner could not maintain the two-hand grip')
+
         self.planned = True
 
     def contact_reference(self, t):
@@ -592,6 +652,17 @@ class TrajectoryNode(Node):
             f'SHAFT DIRECTION {shaft_result}: '
             f'error={np.degrees(shaft_error):.2f} deg'
         )
+
+    def valid_grip_candidate(self, qa):
+        if not np.all(np.isfinite(qa)):
+            return False
+        if np.any(qa < self.qmin[self.activeindex]) or np.any(qa > self.qmax[self.activeindex]):
+            return False
+
+        _, _, _, _, _, grip_error, Rdesired, RL = self.grip_task(qa)
+        cosine = (np.trace(Rdesired.T @ RL) - 1.0) / 2.0
+        angle = np.arccos(np.clip(cosine, -1.0, 1.0))
+        return np.linalg.norm(grip_error) <= self.grip_position_tolerance and angle <= self.grip_orientation_tolerance
 
     def skew(self, v):
         x, y, z = v
