@@ -188,8 +188,8 @@ class TrajectoryNode(Node):
 
         # Use one mapped intermediate pose to retain the existing swing shape
         self.use_swing_waypoint = True
-        self.Twaypoint = 0.35 * self.Tcontact
-        self.lam_flatten = 6.0
+        self.Twaypoint = 0.30 * self.Tcontact
+        self.lam_flatten = 0.0
         self.plan_iterations = 300
         self.plan_position_tolerance = 0.001
         self.plan_grip_tolerance = 0.0001
