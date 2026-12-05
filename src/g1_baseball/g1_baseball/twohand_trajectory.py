@@ -16,8 +16,6 @@ from asyncio import Future
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from math               import pi, sin, cos, acos, atan2, sqrt, fmod, exp
-
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Header
@@ -27,8 +25,6 @@ from ament_index_python.packages import get_package_share_directory
 from hw5code.KinematicChain import KinematicChain
 from utils.TransformHelpers import *
 from utils.TrajectoryUtils import *
-
-
 
 #
 # Trajectory Generator Node Class
@@ -168,7 +164,7 @@ class TrajectoryNode(Node):
 
         # Compute the matched starting pose for the Cartesian swing.
         self.qa_ready = self.qready[self.activeindex].copy()
-        pR, RR, _, pL, RL, _ = self.both_fkin(self.qa_ready)
+        pR, RR, _, _, RL, _ = self.both_fkin(self.qa_ready)
 
         self.pstart = pR.copy()
         self.Rgrip = RR.T @ RL
@@ -182,7 +178,6 @@ class TrajectoryNode(Node):
         self.Tcontact = 3.3
         self.Tstop = 1.0
         self.Thold = 2.0
-        self.Tshaft = 0.85 * self.Tcontact
 
         # Added for follow through
         self.Textend = 1.2
@@ -198,20 +193,10 @@ class TrajectoryNode(Node):
         # Arm wrapping during follow-through
         self.Twrist_roll = self.Troll
         self.Troll_wrap_overlap = 0.5
-        self.Twrist_yaw = 0.5 * self.Twrap
-        self.Telbow_bend = 0.5 * self.Twrap
         self.joint_wrap_changes = [
             {
                 'right_wrist_roll_joint': 15.0,
                 'left_wrist_roll_joint': -15.0,
-            },
-            {
-                'right_wrist_yaw_joint': 15.0,
-                'left_wrist_yaw_joint': -15.0,
-            },
-            {
-                'right_elbow_joint': -25.0,
-                'left_elbow_joint': -25.0,
             }
         ]
 
@@ -287,7 +272,6 @@ class TrajectoryNode(Node):
         self.hit_direction = self.vcontact / speed
         
         p_ready, R_ready, _, _, _, _ = self.both_fkin(self.qready[self.activeindex])
-        self.shaft_ready = R_ready[:, 2].copy()
         up = np.array([0.0, 0.0, 1.0])
         self.shaft_contact = np.cross(self.hit_direction, up)
 
@@ -319,18 +303,6 @@ class TrajectoryNode(Node):
         # Prefer the chest position early, then prioritize contact orientation.
         self.Thandoff_start = 0.35 * self.Tcontact
         self.Thandoff_end = 0.70 * self.Tcontact
-
-        # Lowest-priority preference for an upright torso
-        self.use_upright = False # True
-        self.lam_upright = 0.8
-
-        self.upright_columns = np.array([
-            self.activenames.index('waist_pitch_joint'),
-            self.activenames.index('waist_roll_joint')
-        ])
-
-        self.upright_target = np.zeros(len(self.upright_columns))
-
     
         # Debugger for checking if desired contact point + velo hit (delete afterwards)
         self.contact_checked = False
@@ -484,45 +456,6 @@ class TrajectoryNode(Node):
         # Remove floating-point overshoot at a bound
         return np.clip(qdot, lower, upper), limited
 
-    def shaft_segment(self, t, T, start, finish, long_way = False):
-        '''
-        Helper function to smoothly rotate one unit shaft direction toward another
-        '''
-        axis = np.cross(start, finish)
-        length = np.linalg.norm(axis)
-        cosine = np.clip(start @ finish, -1.0, 1.0)
-        total_angle = np.arctan2(length, cosine)
-
-        if total_angle < 1e-8:
-            return start.copy(), np.zeros(3)
-
-        if length > 1e-8:
-            axis /= length
-        else:
-            # Also handles opposite directions without dividing by zero
-            basis = np.eye(3)[np.argmin(np.abs(start))]
-            axis = np.cross(start, basis)
-            axis /= np.linalg.norm(axis)
-
-        # Reverse the route while keeping the same endpoint direction.
-        if long_way:
-            axis = -axis
-            total_angle = 2.0 * np.pi - total_angle
-
-        angle, angledot = goto5(np.clip(t, 0.0, T), T, 0.0, total_angle)
-
-        direction = Rotn(axis, float(angle)) @ start
-        angular_velocity = float(angledot) * axis
-
-        return direction, angular_velocity
-
-    def shaft_reference(self, t):
-        '''
-        Guide the shaft while primary position task supplies sweep 
-        '''
-        return self.shaft_segment(t, self.Tshaft, self.shaft_ready, self.shaft_contact, long_way=False)
-
-
     def add_posture(self, J, pR, JR, RR, qa, qdot, t):
         '''
         Prefer hands in front of the torso early, then contact orientation
@@ -610,58 +543,7 @@ class TrajectoryNode(Node):
 
         qdot = qdot + fraction * correction
 
-        if self.use_upright:
-            Jprotected = np.vstack((J, Jsecondary))
-            qdot = self.add_upright(Jprotected, qa, qdot)
-
         return qdot
-
-    def add_upright(self, Jprotected, qa, qdot):
-        '''
-        Prefer neutral waist pitch and roll using remaining freedom.
-        Preserve the existing swing and posture task velocities.
-        '''
-
-        Jupright = np.zeros((len(self.upright_columns), len(qa)))
-        Jupright[np.arange(len(self.upright_columns)), self.upright_columns] = 1.0
-
-        desired_rate = self.lam_upright * (self.upright_target - qa[self.upright_columns])
-
-        lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
-        upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
-
-        free = (qdot > lower + 1e-8) & (qdot < upper - 1e-8)
-
-        if not np.any(free):
-            return qdot
-
-        # Null space of both the primary task and current posture task.
-        Jfree = Jprotected[:, free]
-        N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
-
-        projected = Jupright[:, free] @ N
-        remaining_rate = desired_rate - Jupright @ qdot
-
-        A = projected @ projected.T + self.gamma**2 * np.eye(len(desired_rate))
-
-        correction = np.zeros(len(qa))
-        correction[free] = N @ projected.T @ np.linalg.solve(A, remaining_rate)
-
-        # Reduce only this correction if a joint bound would be crossed.
-        fraction = 1.0
-
-        for i in range(len(qa)):
-            if correction[i] > 0.0:
-                fraction = min(fraction, (upper[i] - qdot[i]) / correction[i])
-            elif correction[i] < 0.0:
-                fraction = min(fraction, (lower[i] - qdot[i]) / correction[i])
-
-        fraction = np.clip(fraction, 0.0, 1.0)
-
-        if fraction < 1.0:
-            fraction *= 0.99
-
-        return qdot + fraction * correction
 
     #### Helper functions for follow through ####
     def xyz_angles(self, R):
@@ -894,22 +776,12 @@ class TrajectoryNode(Node):
 
     def joint_wrap_reference(self, t):
         '''
-        Three connected joint splines, beginning at the measured pose.
+        Joint spline for wrist roll phase of follow through
         '''
-        times = np.array([0.0, self.Twrist_roll, self.Twrist_roll + self.Twrist_yaw, self.Twrist_roll + self.Twrist_yaw + self.Telbow_bend])
-
-        t = float(np.clip(t, 0.0, times[-1]))
-
-        if t < times[1]:
-            i = 0
-        elif t < times[2]:
-            i = 1
-        else:
-            i = 2
-
+        t = float(np.clip(t, 0.0, self.Twrist_roll))
         zero = np.zeros_like(self.joint_wrap_points[0])
 
-        return spline5(t - times[i], times[i + 1] - times[i], self.joint_wrap_points[i], self.joint_wrap_points[i + 1], self.joint_wrap_rates[i], self.joint_wrap_rates[i + 1], zero, zero)
+        return spline5(t, self.Twrist_roll, self.joint_wrap_points[0], self.joint_wrap_points[1], self.joint_wrap_rates[0], self.joint_wrap_rates[1], zero, zero)
 
     def joint_wrap_command(self, t, qa, pR, RR, JR, Jgrip, Jrelative, grip_error, Rgrip_desired, RL, waist_velocity):
         '''
@@ -931,10 +803,7 @@ class TrajectoryNode(Node):
         # Primary task: maintain the relative two-hand grip
         J = np.vstack((Jgrip, Jrelative))
 
-        xr = np.concatenate((
-            self.lam * grip_error,
-            self.lam * eR(Rgrip_desired, RL)
-        ))
+        xr = np.concatenate((self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
 
         qdot, limited = self.solve_ik(J, xr, qa, waist_velocity=waist_velocity)
 
@@ -1154,14 +1023,6 @@ class TrajectoryNode(Node):
 
         # Diagnose wrap progress and joints at position/velocity bounds.
         if self.t - self.last_task_wrap_log >= 1.0:
-            shaft_error = np.arccos(np.clip(RR[:, 2] @ desired_axis, -1.0, 1.0))
-
-            self.get_logger().info(
-                f'WRAP: hand error={1000*np.linalg.norm(htarget-h):.1f} mm, '
-                f'shaft error={np.degrees(shaft_error):.1f} deg, '
-                f'grip error={1000*np.linalg.norm(grip_error):.1f} mm'
-            )
-
             binding = np.isclose(qdot, lower, atol=1e-6) | np.isclose(qdot, upper, atol=1e-6)
             binding[:3] = False
 
@@ -1306,21 +1167,17 @@ class TrajectoryNode(Node):
             # JOINT MOTION: Move from the initial configuration to the ready pose
             qc, qcdot = goto5(self.t, self.Tready, self.q0, self.qready)
 
-
         else:
             # cartesian swing
             t = self.t - t1
             zero = np.zeros(3)
 
-            if self.t < t2: 
+            if self.t <= t2 + 1e-9: 
                 # Phase 2 (ready --> contact)
-                pd, vd = self.sweetspot_reference(t)
-            
-            elif self.t < t3:
-                pd, vd = spline5(self.t - t2, self.Tstop, self.pcontact, self.pstop, self.vcontact, zero, zero, zero)
-            else:
-                pd = self.pstop.copy()
-                vd = zero
+                if self.t < t2:
+                    pd, vd = self.sweetspot_reference(t)
+                else: 
+                    pd, vd = spline5(self.t - t2, self.Tstop, self.pcontact, self.pstop, self.vcontact, zero, zero, zero)
             
             qa = self.qc[self.activeindex].copy()
             pR, RR, JR, pL, RL, JL = self.both_fkin(qa)
@@ -1337,12 +1194,12 @@ class TrajectoryNode(Node):
             Jgrip = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]
             Jrelative = JL[3:] - JR[3:]
 
-            J = np.vstack((JR[:3], Jgrip, Jrelative))
-            xr = np.concatenate((vd + self.lam * ep(pd, pR), self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
-
             if self.t <= t2 + 1e-9: 
                 # contact controller
+                J = np.vstack((JR[:3], Jgrip, Jrelative))
+                xr = np.concatenate((vd + self.lam * ep(pd, pR), self.lam * grip_error, self.lam * eR(Rgrip_desired, RL)))
                 qadot, limited = self.solve_ik(J, xr, qa)
+
                 # Use remaining freedoms to make the shaft perpendicular to desired striking direction
                 if self.use_posture: 
                     qadot = self.add_posture(J, pR, JR, RR, qa, qadot, t)
@@ -1374,7 +1231,6 @@ class TrajectoryNode(Node):
                 qc[self.activeindex[:3]] = self.follow_waist_command
             qcdot = np.zeros(self.N)
             qcdot[self.activeindex] = (qc[self.activeindex] - qa) / self.dt
-
 
         # Keep the bat contact position fixed
         qc[self.sliderindex] = self.contact_distance
