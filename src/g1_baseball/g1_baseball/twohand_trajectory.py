@@ -176,7 +176,7 @@ class TrajectoryNode(Node):
         # Phase durations
         self.Tready = 4.0
         self.Tcontact = 3.3
-        self.Tstop = 1.0
+        self.Tstop = 3.0
         self.Thold = 2.0
 
         # Grip correction and joint reference tracking
