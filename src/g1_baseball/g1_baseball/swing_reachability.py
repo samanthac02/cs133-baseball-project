@@ -18,7 +18,7 @@ from baseball_interfaces.msg import Pitch
 from . import twohand_trajectory
 from .KinematicChain import KinematicChain, JointType, parse_HTML
 from utils.TransformHelpers import ep, eR, R_from_quat
-from utils.TrajectoryUtils import spline5
+from utils.TrajectoryUtils import spline5, goto5
 
 
 def swing_constants():
@@ -28,13 +28,15 @@ def swing_constants():
     assignments = {ast.unparse(target): statement.value
                    for statement in init.body if isinstance(statement, ast.Assign)
                    for target in statement.targets}
-    scalars = ('contact_distance', 'grip_spacing', 'Tready', 'Tcontact', 'Tstop',
-               'lam', 'gamma', 'dt')
+    scalars = ('contact_distance', 'grip_spacing', 'Tready',
+               'lam', 'gamma', 'dt', 'contact_position_tolerance',
+               'contact_velocity_tolerance', 'grip_position_tolerance')
     values = {name: ast.literal_eval(assignments['self.' + name]) for name in scalars}
-    for name in ('pcontact', 'vcontact'):
-        values[name] = np.array(ast.literal_eval(assignments['self.' + name].args[0]))
+    values['vcontact'] = np.array(ast.literal_eval(assignments['self.vcontact'].args[0]))
     values['qa_ready'] = np.radians(ast.literal_eval(
         assignments['self.qready[self.activeindex]'].args[0].args[0]))
+    values['grip_orientation_tolerance'] = np.radians(ast.literal_eval(
+        assignments['self.grip_orientation_tolerance'].args[0]))
     return values
 
 
@@ -54,15 +56,20 @@ class SwingModel:
     solve_ik = twohand_trajectory.TrajectoryNode.solve_ik
     skew = twohand_trajectory.TrajectoryNode.skew
 
-    def __init__(self, node, urdf, spacing):
+    def __init__(self, node, urdf):
         self.__dict__.update(swing_constants())
         joints = [j for j in ET.fromstring(urdf).findall('joint')
                   if j.get('type') in ('revolute', 'continuous', 'prismatic')]
         names = [j.get('name') for j in joints]
         self.rightchain, right = chain_from_urdf(node, urdf, 'bat_tip')
         self.leftchain, left = chain_from_urdf(node, urdf, 'left_grip')
+        right_reach = sum(np.linalg.norm(step.Tshift[:3, 3]) for step in self.rightchain.chain) + self.contact_distance
+        left_reach = sum(np.linalg.norm(step.Tshift[:3, 3]) for step in self.leftchain.chain) + self.contact_distance + self.grip_spacing
+        self.reach_radius = min(right_reach, left_reach) + self.contact_position_tolerance
         right = right[:-1]
         active = list(dict.fromkeys(right + left))
+        self.joint_names = active
+        self.integration_step = self.dt
         self.activeindex = np.array([names.index(name) for name in active])
         self.rightcolumns = np.array([active.index(name) for name in right])
         self.leftcolumns = np.array([active.index(name) for name in left])
@@ -77,36 +84,46 @@ class SwingModel:
                 if limit.get('velocity'):
                     self.qspeed[i] = float(limit.get('velocity'))
         self.left_offset = np.array([0., 0., -self.contact_distance - self.grip_spacing])
+        self.pstart, Rstart, _, _, RL, _ = self.both_fkin(self.qa_ready)
+        self.Rgrip = Rstart.T @ RL
+        self.preparation_times = np.linspace(0., self.Tready, round(self.Tready / self.dt) + 1)
+        preparation = [goto5(t, self.Tready, np.zeros_like(self.qa_ready), self.qa_ready)
+                       for t in self.preparation_times]
+        self.preparation_q, self.preparation_qdot = map(np.array, zip(*preparation))
+        self.preparation_feasible = (
+            np.all(self.preparation_q >= self.qmin[self.activeindex])
+            and np.all(self.preparation_q <= self.qmax[self.activeindex])
+            and np.all(1.875 * np.abs(self.qa_ready) / self.Tready <= self.qspeed[self.activeindex]))
+
+    def plan(self, target, duration):
         qa = self.qa_ready.copy()
-        pstart, Rstart, _, _, RL, _ = self.both_fkin(qa)
-        Rgrip = Rstart.T @ RL
-        pstop = self.pcontact + .5 * self.Tstop * self.vcontact
+        times = np.linspace(0., duration, max(1, math.ceil(duration / self.integration_step)) + 1)
+        self.dt = times[1] - times[0]
+        positions, velocities = [], []
         zero = np.zeros(3)
-        samples = []
-        previous = None
-        for k in range(round((self.Tcontact + self.Tstop) / self.dt) + 1):
-            t = k * self.dt
+        for t in times:
             pR, RR, JR, pL, RL, JL = self.both_fkin(qa)
             offset = RR @ self.left_offset
             grip_error = pR + offset - pL
-            Rdesired = RR @ Rgrip
-            sample = np.r_[self.Tready + t, pR]
-            count = 1 if previous is None else max(1, math.ceil(np.linalg.norm(pR - previous[1:]) / spacing))
-            samples.append(sample[None, :] if previous is None
-                           else np.linspace(previous, sample, count + 1)[1:])
-            previous = sample
-            if t < self.Tcontact:
-                pd, vd = spline5(t, self.Tcontact, pstart, self.pcontact, zero, self.vcontact, zero, zero)
-            else:
-                pd, vd = spline5(t - self.Tcontact, self.Tstop, self.pcontact, pstop, self.vcontact, zero, zero, zero)
+            Rdesired = RR @ self.Rgrip
+            angle = np.arccos(np.clip((np.trace(Rdesired.T @ RL) - 1.) / 2., -1., 1.))
+            if (np.linalg.norm(grip_error) > self.grip_position_tolerance
+                    or angle > self.grip_orientation_tolerance):
+                return None
+            pd, vd = spline5(t, duration, self.pstart, target, zero, self.vcontact, zero, zero)
             J = np.vstack((JR[:3], JL[:3] - JR[:3] + self.skew(offset) @ JR[3:], JL[3:] - JR[3:]))
             xr = np.concatenate((vd + self.lam * ep(pd, pR), self.lam * grip_error,
                                  self.lam * eR(Rdesired, RL)))
             qdot, _ = self.solve_ik(J, xr, qa)
-            qa = np.clip(qa + self.dt * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
-        samples = np.vstack(samples)
-        self.times, self.positions = samples[:, 0], samples[:, 1:]
-        node.get_logger().info(f'Loaded {len(samples)} swing points')
+            positions.append(qa.copy())
+            velocities.append(qdot)
+            if t < duration:
+                qa = np.clip(qa + self.dt * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
+        if (np.linalg.norm(pR - target) > self.contact_position_tolerance
+                or np.linalg.norm(JR[:3] @ qdot - self.vcontact) > self.contact_velocity_tolerance):
+            return None
+        return {'times': times, 'positions': np.array(positions),
+                'velocities': np.array(velocities), 'bat_axis': RR[:, 2]}
 
 
 def real_roots(coefficients):
@@ -143,16 +160,26 @@ def contact_windows(position, velocity, acceleration, center, radius, end):
     return windows
 
 
-def classify(candidates, elapsed, reaction_time, landing_time=math.inf):
-    if len(candidates) == 0:
-        return False, None, 'OUT OF RANGE'
-    tof, entry, exit_time = np.asarray(candidates).T
-    arrival = np.maximum(entry, elapsed + reaction_time + tof)
-    feasible = (arrival <= exit_time) & (arrival < landing_time) & (elapsed < landing_time)
-    if feasible.any():
-        index = np.argmin(np.where(feasible, arrival, np.inf))
-        return True, float(arrival[index] - tof[index]), 'REACHABLE'
-    return False, None, 'TOO LATE'
+def candidate_times(windows):
+    if not windows:
+        return np.array([])
+    starts, ends = np.asarray(windows).T
+    lengths = ends - starts
+    distances = np.linspace(0., lengths.sum(), 20)
+    cumulative = np.r_[0., np.cumsum(lengths)]
+    indices = np.minimum(np.searchsorted(cumulative[1:], distances, side='right'), len(starts) - 1)
+    return starts[indices] + distances - cumulative[indices]
+
+
+def orientation_score(bat_axis, ball_velocity):
+    speed = np.linalg.norm(ball_velocity)
+    return float(1. - np.clip(abs(bat_axis @ ball_velocity) / speed, 0., 1.)) if speed else 0.
+
+
+def choose_candidate(candidates, elapsed, reaction_time):
+    feasible = [candidate for candidate in candidates
+                if candidate['start_delay'] >= elapsed + reaction_time]
+    return max(feasible, key=lambda candidate: candidate['score'], default=None)
 
 
 class SwingReachability(Node):
@@ -162,12 +189,13 @@ class SwingReachability(Node):
         defaults = {
             'urdf_file': str(share / 'urdf/g1_baseball.urdf'),
             'start_mode': 'initial', 'reaction_time': .1,
-            'contact_radius': .03175, 'sample_spacing': .002, 'update_rate_hz': 5.,
+            'prediction_horizon_s': 30.,
+            'swing_duration_s': 5., 'update_rate_hz': 5.,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
-        spacing, rate = self.value('sample_spacing'), self.value('update_rate_hz')
-        self.model = SwingModel(self, Path(self.value('urdf_file')).read_text(), spacing)
+        rate = self.value('update_rate_hz')
+        self.model = SwingModel(self, Path(self.value('urdf_file')).read_text())
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -175,7 +203,7 @@ class SwingReachability(Node):
         self.sub = self.create_subscription(Pitch, '/baseball/pitch', self.on_pitch, qos)
         self.pitch = None
         self.timer = self.create_timer(1 / rate, self.update)
-        self.get_logger().info('Ready: full swing-path check; publishing scheduled ROS start timestamps.')
+        self.get_logger().info('Ready: sampling the ball through the robot workspace; scoring 20 swings by orientation.')
 
     def value(self, name):
         return self.get_parameter(name).value
@@ -184,6 +212,7 @@ class SwingReachability(Node):
         self.pitch = pitch
         self.candidates = None
         self.last_reason = None
+        self.selected_swing = None
         self.update()
 
     def find_candidates(self):
@@ -194,23 +223,50 @@ class SwingReachability(Node):
         ]
         mode = self.value('start_mode')
         self.reaction = self.value('reaction_time')
-        radius = self.value('contact_radius')
         stamp = Time.from_msg(pitch.header.stamp, clock_type=self.get_clock().clock_type)
         transform = self.buffer.lookup_transform(pitch.header.frame_id, 'pelvis', stamp).transform
         translation, q = transform.translation, transform.rotation
         translation = np.array([translation.x, translation.y, translation.z])
         quaternion = np.array([q.x, q.y, q.z, q.w])
         rotation = R_from_quat(quaternion)
-        points = self.model.positions @ rotation.T + translation
-        self.landing_time = ground_time(position, velocity, acceleration,
-                                        pitch.ground_z + pitch.ball_diameter / 2)
-        preparation = self.model.Tready if mode == 'ready' else 0.
+        landing = ground_time(position, velocity, acceleration, pitch.ground_z + pitch.ball_diameter / 2)
+        end = landing if math.isfinite(landing) else self.value('prediction_horizon_s')
+        end = np.nextafter(end, 0.)
+        windows = contact_windows(position, velocity, acceleration, translation,
+                                  self.model.reach_radius, end)
+        times = candidate_times(windows)
+        self.sample_times = times
+        self.expired_candidates = 0
+        duration = self.value('swing_duration_s')
+        preparation = self.model.Tready if mode == 'initial' else 0.
+        if preparation and not self.model.preparation_feasible:
+            return []
         candidates = []
-        for phase, point in zip(self.model.times, points):
-            windows = contact_windows(position, velocity, acceleration, point,
-                                      radius + pitch.ball_diameter / 2, self.landing_time)
-            candidates.extend((float(phase - preparation), entry, exit_time)
-                              for entry, exit_time in windows)
+        release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
+        for index, arrival in enumerate(times):
+            start_delay = float(arrival - duration - preparation)
+            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
+            if start_delay < elapsed + self.reaction:
+                self.expired_candidates += 1
+                continue
+            point = position + velocity * arrival + .5 * acceleration * arrival**2
+            target = rotation.T @ (point - translation)
+            plan = self.model.plan(target, duration)
+            if plan is None:
+                continue
+            plan.update(pitch_id=pitch.pitch_id, candidate_index=index,
+                        contact_time=float(arrival), contact_position=point,
+                        start_delay=start_delay,
+                        score=orientation_score(rotation @ plan['bat_axis'], velocity + acceleration * arrival),
+                        joint_names=self.model.joint_names, start_mode=mode)
+            if preparation:
+                plan['times'] = np.r_[self.model.preparation_times[:-1], preparation + plan['times']]
+                plan['positions'] = np.vstack((self.model.preparation_q[:-1], plan['positions']))
+                plan['velocities'] = np.vstack((self.model.preparation_qdot[:-1], plan['velocities']))
+            candidates.append(plan)
+        self.get_logger().info(
+            f'Pitch {pitch.pitch_id}: {len(candidates)}/{len(times)} candidates have a feasible swing; '
+            f'{self.expired_candidates} skipped because their start time passed')
         return candidates
 
     def publish_result(self, reachable, start_delay, reason):
@@ -237,7 +293,17 @@ class SwingReachability(Node):
             if self.candidates is None:
                 self.candidates = self.find_candidates()
                 elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
-            self.publish_result(*classify(self.candidates, elapsed, self.reaction, self.landing_time))
+            selected = choose_candidate(self.candidates, elapsed, self.reaction)
+            if selected is not None:
+                if self.selected_swing is not selected:
+                    self.get_logger().info(
+                        f"Selected candidate {selected['candidate_index'] + 1}/20; "
+                        f"orientation score={selected['score']:.3f}; contact at {selected['contact_time']:.3f}s after release")
+                self.selected_swing = selected
+                self.publish_result(True, selected['start_delay'], 'REACHABLE')
+            else:
+                self.selected_swing = None
+                self.publish_result(False, None, 'TOO LATE' if self.candidates or self.expired_candidates else 'OUT OF RANGE')
         except TransformException as error:
             self.publish_result(False, None, 'UNAVAILABLE: ' + str(error))
 

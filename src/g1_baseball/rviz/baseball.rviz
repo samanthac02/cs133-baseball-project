@@ -1,78 +1,130 @@
 Panels:
   - Class: rviz_common/Displays
+    Help Height: 70
     Name: Displays
-
+    Property Tree Widget:
+      Expanded: ~
+      Splitter Ratio: 0.5
+    Tree Height: 503
 Visualization Manager:
   Class: ""
-  Global Options:
-    Fixed Frame: world
-    Background Color: 48; 48; 48
-    Frame Rate: 30
-
   Displays:
-    - Class: rviz_default_plugins/Grid
+    - Alpha: 0.5
+      Cell Size: 0.20000000298023224
+      Class: rviz_default_plugins/Grid
+      Color: 160; 160; 164
+      Enabled: true
+      Line Style:
+        Line Width: 0.029999999329447746
+        Value: Lines
       Name: Grid
-      Enabled: true
-      Cell Size: 0.2
+      Normal Cell Count: 0
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0
       Plane: XY
-
-    - Class: rviz_default_plugins/RobotModel
-      Name: RobotModel
-      Enabled: true
-      Alpha: 1
-      Visual Enabled: true
+      Plane Cell Count: 10
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Alpha: 1
+      Class: rviz_default_plugins/RobotModel
       Collision Enabled: false
+      Description File: ""
       Description Source: Topic
       Description Topic:
-        Value: /robot_description
         Depth: 1
+        Durability Policy: Transient Local
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Durability Policy: Transient Local
+        Value: /robot_description
+      Enabled: true
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        Link Tree Style: ""
+      Mass Properties:
+        Inertia: false
+        Mass: false
+      Name: RobotModel
       TF Prefix: ""
-    
+      Update Interval: 0
+      Value: true
+      Visual Enabled: true
     - Class: rviz_default_plugins/Marker
       Enabled: true
       Name: Contact Target
-      Namespaces: {}
+      Namespaces:
+        {}
       Topic:
         Depth: 10
         Durability Policy: Volatile
+        Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /contact_target
       Value: true
-
     - Class: rviz_default_plugins/Marker
       Enabled: true
       Name: Baseball
-      Namespaces: {}
+      Namespaces:
+        baseball: true
       Topic:
         Depth: 1
         Durability Policy: Transient Local
+        Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /baseball/marker
       Value: true
-
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: world
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Interact
+      Hide Inactive Objects: true
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
       Distance: 2.5
-      Pitch: 0.3
-      Yaw: 0.8
-      Target Frame: pelvis
+      Enable Stereo Rendering:
+        Stereo Eye Separation: 0.05999999865889549
+        Stereo Focal Distance: 1
+        Swap Stereo Eyes: false
+        Value: false
       Focal Point:
         X: 0
         Y: 0
         Z: 0
-      
-  Tools: 
-    - Class: rviz_default_plugins/MoveCamera
-    - Class: rviz_default_plugins/Interact
-    - Class: rviz_default_plugins/Select
-    - Class: rviz_default_plugins/FocusCamera
-
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05000000074505806
+      Invert Z Axis: false
+      Name: Current View
+      Near Clip Distance: 0.009999999776482582
+      Pitch: -0.5049999356269836
+      Target Frame: pelvis
+      Value: Orbit (rviz_default_plugins)
+      Yaw: 6.2781853675842285
+    Saved: ~
 Window Geometry:
-  Width: 1200
-  Height: 800
+  Displays:
+    collapsed: false
+  Height: 731
+  Hide Left Dock: false
+  Hide Right Dock: false
+  QMainWindow State: 000000ff00000000fd0000000100000000000001560000027dfc0200000001fb000000100044006900730070006c006100790073010000003f0000027d000000cc00ffffff000003620000027d00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Width: 1214
+  X: 66
+  Y: 32
