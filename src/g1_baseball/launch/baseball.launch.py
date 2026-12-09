@@ -27,7 +27,8 @@ def nodes(context):
         Node(package='g1_baseball', executable='baseball_sim', output='screen', parameters=[config]),
         Node(package='g1_baseball', executable='swing_reachability', output='screen',
              condition=IfCondition(LaunchConfiguration('auto_swing')),
-             parameters=[{'use_sim_time': simulation_time}]),
+             parameters=[{'use_sim_time': simulation_time,
+                          'contact_distance': float(LaunchConfiguration('contact_distance').perform(context))}]),
         Node(package='rviz2', executable='rviz2', name='baseball_rviz',
              condition=IfCondition(LaunchConfiguration('rviz')),
              arguments=['-d', str(share / 'rviz/baseball.rviz')],
@@ -43,5 +44,6 @@ def generate_launch_description():
         DeclareLaunchArgument('publish_world_tf', default_value='true'),
         DeclareLaunchArgument('pelvis_height', default_value='0.8'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('contact_distance', default_value='0.50'),
         OpaqueFunction(function=nodes),
     ])

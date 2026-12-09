@@ -38,7 +38,7 @@ from utils.TrajectoryUtils import *
 class TrajectoryNode(Node):
 
     # Initialization
-    def __init__(self, name, future, offline=False):
+    def __init__(self, name, future, offline=False, contact_distance=0.50):
         # Initialize the node and store the future object
         super().__init__(name)
         self.future = future
@@ -67,7 +67,7 @@ class TrajectoryNode(Node):
         # Map a joint name to its index in the joint vector
         self.jointindex = {name: i for i, name in enumerate(self.jointnames)}
 
-        self.contact_distance = 0.50    # Location of ball contact on the bat
+        self.contact_distance = float(contact_distance)    # Location of ball contact (sweet spot) along the bat
         self.slidername = 'bat_tip_joint'
         self.sliderindex = self.jointindex[self.slidername]
 

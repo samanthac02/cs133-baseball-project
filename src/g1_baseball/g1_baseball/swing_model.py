@@ -6,8 +6,8 @@ from utils.TrajectoryUtils import goto5
 
 
 class SwingModel(TrajectoryNode):
-    def __init__(self):
-        super().__init__('swing_model', None, offline=True)
+    def __init__(self, contact_distance=0.50):
+        super().__init__('swing_model', None, offline=True, contact_distance=contact_distance)
         self.get_logger().set_level(LoggingSeverity.ERROR)
         self.strike_velocity = self.vcontact.copy()
         right = sum(np.linalg.norm(s.Tshift[:3, 3]) for s in self.rightchain.chain) + self.contact_distance

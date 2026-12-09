@@ -79,7 +79,8 @@ def interpolate(plan, elapsed):
 class SwingReachability(Node):
     def __init__(self):
         super().__init__('swing_reachability')
-        self.model = SwingModel()
+        self.declare_parameter('contact_distance', .50)    # sweet spot: meters from the right hand along the bat
+        self.model = SwingModel(self.value('contact_distance'))
         for name, value in {'start_mode': 'initial', 'reaction_time': .25,
                             'swing_duration_s': self.model.Tcontact, 'candidate_count': 10,
                             'prediction_horizon_s': 30., 'max_start_lateness_s': .05}.items():
