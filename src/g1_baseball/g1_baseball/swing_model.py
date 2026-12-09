@@ -31,7 +31,8 @@ class SwingModel(TrajectoryNode):
             p, R, _, _, _, _ = self.both_fkin(qa)
 
             if not self.valid_grip_candidate(qa): 
-                return None
+                qa = self.qa_ready.copy()
+                p, R, _, _, _, _ = self.both_fkin(qa)
 
             # This allows for swings and misses
             miss_distance = float(np.linalg.norm(p - target))

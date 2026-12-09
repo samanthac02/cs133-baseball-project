@@ -157,7 +157,7 @@ class SwingReachability(Node):
             inside_times = candidate_times(windows, count)
 
             # Also consider attempts outside the reach sphere
-            elapsed = (self.get_clock.now().nanoseconds - release_ns) / 1e9
+            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
             earliest = max(0., elapsed + reaction + duration + preparation)
             latest = np.nextafter(end, 0.)
 
