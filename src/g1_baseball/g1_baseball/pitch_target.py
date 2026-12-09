@@ -7,10 +7,10 @@ from .pitch_examples import GRAVITY, launch_pitch
 
 
 START_POSITION = [.6, 2., 1.8]
-CONTACT_POSITION = [.6, .2, 1.1]
+CONTACT_POSITION = [0.65, .4, 1.0]
 CONTACT_TIME = 10.
-EXIT_VELOCITY = [2., 0., 1.2]
-RELEASE_DELAY = 5.
+EXIT_VELOCITY = [0., 2., 1.2]
+RELEASE_DELAY = 10.
 
 
 def main(args=None):
