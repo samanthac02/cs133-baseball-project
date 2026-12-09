@@ -1,11 +1,4 @@
-# Progress
-1. Downloaded the official G1 model (located in src/g1_baseball/orig_unitree) from https://github.com/unitreerobotics/unitree_ros/tree/master/robots/g1_description. Moved all the STL files from this repo into src/g1_baseball/meshes. Moved the URDF file into src/g1_baseball/urdf.
-
-2. CADed a baseball bat in Fusion and exported it as STL into src/g1_baseball/meshes directory
-
-3. Connected the bat to the G1's right hand in the URDF (with a small offset that I determined by visually looking at the viewer)
-
-# Build
+# Setup
 ```sh
 cd ~/robotws/cs133-baseball-project
 
@@ -40,7 +33,44 @@ ros2 run g1_baseball trajectory
 ros2 run g1_baseball twohand_trajectory
 ```
 
-### Reachability
-Terminal 1: ros2 launch g1_baseball baseball.launch.py rviz:=true
-Terminal 2: ros2 run g1_baseball swing_reachabillity
-Terminal 3: ros2 service call /baseball/launch std_srvs/srv/Trigger '{}'
+### Running the Visualizer
+```sh
+ros2 launch g1_baseball baseball.launch.py
+```
+
+### Changing Sweet Spot
+Note: default is 0.5
+
+```sh
+ros2 launch g1_baseball baseball.launch.py contact_distance:=0.40
+```
+
+### Throwing Pitches
+Setup:
+
+```sh
+cd ~/robotws/cs133-baseball-project
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+```
+
+Example pitches:
+
+```sh
+ros2 run g1_baseball pitch_example straight
+ros2 run g1_baseball pitch_example left1
+ros2 run g1_baseball pitch_example left2
+ros2 run g1_baseball pitch_example left3
+ros2 run g1_baseball pitch_example left4
+ros2 run g1_baseball pitch_example left5
+ros2 run g1_baseball pitch_example left6
+ros2 run g1_baseball pitch_example right
+ros2 run g1_baseball pitch_example edge_hit
+```
+
+
+Changing the contact point, contact velocity:
+
+```sh
+ros2 run g1_baseball pitch_target --contact 0.65 0.4 1.0 --time 10 --exit 0 2 1.2 --delay 10
+```
