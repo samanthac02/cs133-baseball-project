@@ -146,74 +146,86 @@ class SwingReachability(Node):
         release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
         landing = ground_time(position, velocity, acceleration, pitch.ground_z + pitch.ball_diameter / 2)
         end = landing if math.isfinite(landing) else self.horizon
-        preparation = self.model.Tready if self.mode == 'initial' else 0.
+        latest = np.nextafter(end, 0.)
         count = max(2, int(count))
         if pitch.contact_time_s > 0:
-            times = [pitch.contact_time_s] if pitch.contact_time_s < end else []
+            hit_times = np.array([pitch.contact_time_s]) if pitch.contact_time_s < end else np.array([])
+            fallback_times = hit_times
         else:
             # Retain the original potential-hit candidates
             windows = contact_windows(position, velocity, acceleration, translation,
                                       self.model.reach_radius, np.nextafter(end, 0.))
-            inside_times = candidate_times(windows, count)
+            hit_times = candidate_times(windows, count)
 
-            # Also consider attempts outside the reach sphere
-            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
-            earliest = max(0., elapsed + reaction + duration + preparation)
-            latest = np.nextafter(end, 0.)
+            fallback_times = np.array([])
+            if latest > 0:
+                samples = np.linspace(0., latest, count + 1)[1:]
 
-            extra_times = np.array([])
-            if earliest < latest: 
-                extra_times = np.linspace(earliest, latest, count)
+                # Include closest approaches to the pelvis.
                 d = position - translation
-                roots = real_roots([np.dot(d, velocity), np.dot(velocity, velocity) + np.dot(d, acceleration), 1.5 * np.dot(velocity, acceleration), 0.5 * np.dot(acceleration, acceleration)])
-                roots = roots[(roots >= earliest) & (roots <= latest)]
-                extra_times = np.r_[extra_times, roots]
-            times = np.unique(np.r_[inside_times, extra_times])
+                roots = real_roots([np.dot(d, velocity), np.dot(velocity, velocity) + np.dot(d, acceleration), 1.5 * np.dot(velocity, acceleration), .5 * np.dot(acceleration, acceleration)])
+                roots = roots[(roots > 0) & (roots <= latest)]
+                fallback_times = np.unique(np.r_[hit_times, samples, roots])
 
-        estimates, expired = [], 0
         self.full_plans_tried = 0
-        for index, arrival in enumerate(times):
-            if self.cancel.is_set():
-                break
-            delay = float(arrival - duration - preparation)
-            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
-            if delay < elapsed + reaction:
-                expired += 1
-                continue
-            point = position + velocity * arrival + .5 * acceleration * arrival**2
-            target = rotation.T @ (point - translation)
-            incoming = rotation.T @ (velocity + acceleration * arrival)
-            estimate = self.model.estimate(target, incoming, duration)
-            if estimate is None: 
-                continue
-            miss_distance, alignment = estimate
-            estimates.append({'target': target, 'incoming': incoming, 'start_delay': delay,
-                                'candidate_index': index, 'contact_time': float(arrival),
-                                'world_target': point, 'estimate_score': alignment, 
-                                'estimate_miss': miss_distance})
 
-        # Prefer predicted hits; otherwise prefer the smallest miss
-        # Among predicted hits, preserve the alignment preference
-        estimates.sort(key=self.rank)
-        self.get_logger().info(f'{len(estimates)}/{len(times)} contact-pose estimates passed; checking ranked motions')
-        for candidate in estimates:
-            if self.cancel.is_set():
-                break
-            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
-            if candidate['start_delay'] < elapsed + reaction:
-                expired += 1
-                continue
+        def candidate(arrival):
+            point = (position + velocity * arrival + .5 * acceleration * arrival**2)
+            return {'target': rotation.T @ (point - translation),
+                'incoming': rotation.T @ (velocity + acceleration * arrival),
+                'world_target': point, 'contact_time': float(arrival)
+            }
+
+        def evaluate(item, require_hit):
             self.full_plans_tried += 1
-            plan = self.model.evaluate(candidate['target'], candidate['incoming'], duration, self.mode == 'initial')
+            plan = self.model.evaluate(item['target'], item['incoming'], duration, self.mode == 'initial', require_hit=require_hit)
+            if plan is not None:
+                plan.update(item, rotation=rotation, translation=translation)
+                plan['start_delay'] = (plan['contact_time'] - plan['contact_offset'])
+            return plan
+
+        # First pass: preserve the original hit-only search.
+        estimates = []
+        for arrival in hit_times:
+            if self.cancel.is_set():
+                return None, 0
+            item = candidate(arrival)
+            score = self.model.estimate(item['target'], item['incoming'], duration)
+            if score is not None:
+                item['estimate_score'] = score
+                estimates.append(item)
+
+        estimates.sort(key=lambda item: item['estimate_score'], reverse=True)
+
+        for item in estimates:
+            if self.cancel.is_set():
+                return None, 0
+            plan = evaluate(item, require_hit=True)
+            if plan is not None:
+                return plan, len(hit_times)
+
+        # Second pass: bypass the coarse estimate and evaluate
+        # all fallback candidates using the full planner.
+        best_miss = None
+        for arrival in fallback_times:
+            if self.cancel.is_set():
+                return None, 0
+
+            plan = evaluate(candidate(arrival), require_hit=False)
             if plan is None:
                 continue
-            elapsed = (self.get_clock().now().nanoseconds - release_ns) / 1e9
-            if candidate['start_delay'] < elapsed + reaction:
-                expired += 1
-                continue
-            plan.update(candidate, rotation=rotation, translation=translation)
-            return plan, expired, len(times)
-        return None, expired, len(times)
+
+            # A full evaluation may discover a hit that the coarse
+            # estimate rejected. Prefer it over any miss.
+            if plan['verified_hit']:
+                return plan, len(fallback_times)
+
+            if (best_miss is None
+                or (plan['miss_distance'], -plan['score'])
+                < (best_miss['miss_distance'], -best_miss['score'])):
+                best_miss = plan
+
+        return best_miss, len(fallback_times)
 
     def rank(self, item):
         miss = item['estimate_miss']
@@ -233,11 +245,11 @@ class SwingReachability(Node):
                                    self.value('swing_duration_s'), self.reaction, self.value('candidate_count'))
 
     def finish_planning(self):
-        chosen, expired, count = self.job.result()
+        chosen, count = self.job.result()
         self.job = None
         elapsed = (self.get_clock().now().nanoseconds - self.release_ns) / 1e9
         if chosen is None or chosen['start_delay'] < elapsed + self.reaction:
-            reason = 'TOO LATE' if chosen is not None or expired else 'NO VALID SWING'
+            reason = 'TOO LATE' if chosen is not None else 'NO VALID SWING'
             self.result(self.pitch, False)
             self.status('IDLE', reason)
             return
@@ -246,9 +258,11 @@ class SwingReachability(Node):
                                f"{1000 * chosen['miss_distance']:.1f} mm")
         self.start_ns = self.release_ns + round(chosen['start_delay'] * 1e9)
         self.result(self.pitch, True, self.start_ns)
-        self.status('WAITING', f"candidate {chosen['candidate_index'] + 1}/{count}; "
-                    f"estimated score={chosen['estimate_score']:.3f}; verified score={chosen['score']:.3f}; "
-                    f"{self.full_plans_tried} full motion(s) checked")
+        kind = ('VERIFIED HIT ATTEMPT' if chosen['verified_hit'] else 'BEST-EFFORT MISS')
+        self.status('WAITING', f"{kind}; contact time={chosen['contact_time']:.3f}s; "
+            f"predicted contact error="
+            f"{1000 * chosen['miss_distance']:.1f} mm; "
+            f"{self.full_plans_tried} full motion(s) checked")
         marker = Marker()
         marker.header = Header(stamp=self.get_clock().now().to_msg(), frame_id=self.pitch.header.frame_id)
         marker.ns, marker.id, marker.type, marker.action = 'contact_target', 0, Marker.SPHERE, Marker.ADD

@@ -29,23 +29,22 @@ class SwingModel(TrajectoryNode):
                 qdot = self.planning_command(qa, target, np.zeros(3), duration)
                 qa = np.clip(qa + self.dt * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
             p, R, _, _, _, _ = self.both_fkin(qa)
-
-            if not self.valid_grip_candidate(qa): 
-                qa = self.qa_ready.copy()
-                p, R, _, _, _, _ = self.both_fkin(qa)
-
-            # This allows for swings and misses
-            miss_distance = float(np.linalg.norm(p - target))
+            if (np.linalg.norm(p - target) > self.contact_position_tolerance
+                    or not self.valid_grip_candidate(qa)
+                    or np.any(abs(qa - self.qa_ready) > duration * self.qspeed[self.activeindex])):
+                return None
             speed = np.linalg.norm(incoming)
-            alignment = float(1. - np.clip(abs(R[:, 2] @ incoming) / speed, 0., 1.)) if speed else 0.
-            return miss_distance, alignment
+            return float(1. - np.clip(abs(R[:, 2] @ incoming) / speed, 0., 1.)) if speed else 0.
         
         finally:
             self.dt = step
 
-    def evaluate(self, target, incoming, duration, prepare):
+    def evaluate(self, target, incoming, duration, prepare, require_hit = True):
         self.configure_contact(target, self.strike_velocity, duration, incoming)
         self.plan_swing()
+        planned_error = np.linalg.norm(self.both_fkin(self.qcontact)[0] - target)
+        if require_hit and planned_error > self.contact_position_tolerance:
+            return None
         step = self.dt
         times, positions, velocities = [], [], []
         preparation = self.Tready if prepare else 0.
@@ -82,6 +81,12 @@ class SwingModel(TrajectoryNode):
                     velocities.append(v)
                 if not stopping:
                     p, R, J, _, _, _ = self.both_fkin(qa)
+                    miss_distance = float(np.linalg.norm(p - target))
+                    velocity_error = float(np.linalg.norm(J[:3] @ qdot - self.strike_velocity))
+                    verified_hit = (miss_distance <= self.contact_position_tolerance and velocity_error <= self.contact_velocity_tolerance)
+                    if require_hit and not verified_hit:
+                        return None
+                    
                     speed = np.linalg.norm(incoming)
                     score = float(1. - np.clip(abs(R[:, 2] @ incoming) / speed, 0., 1.)) if speed else 0.
                     contact = p.copy()
@@ -91,4 +96,5 @@ class SwingModel(TrajectoryNode):
         return {'times': np.array(times), 'positions': np.array(positions),
                 'velocities': np.array(velocities), 'score': score,
                 'contact_position': contact, 'contact_offset': preparation + duration, 
-                'miss_distance': float(np.linalg.norm(contact - target))}
+                'miss_distance': float(np.linalg.norm(contact - target)), 
+                'velocity_error': velocity_error, 'verified_hit': verified_hit}
