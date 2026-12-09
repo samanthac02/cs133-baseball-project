@@ -19,7 +19,8 @@ PRESETS = {
     'left5': ([.4, 2., 1.8], [0., -.2, 0.], 5., 'reachable but goes through body'),
     'left6': ([-.2, 2., 1.8], [.08, -.2, 0.], 5., 'reachable but weird joints'),
     'right': ([.8, -1.6, 1.8], [0., .2, 0.], 5., 'reachable'),
-    'edge_hit': ([-1.208, .85, 1.8], [.2, 0., 0.], 5., 'reachable near the boundary')
+    'edge_hit': ([-1.208, .85, 1.8], [.2, 0., 0.], 5., 'reachable near the boundary'),
+    'body': ([.0, 2., 1.8], [0., -.2, 0.], 300., 'reachable'),
 }
 
 
