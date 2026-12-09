@@ -64,17 +64,6 @@ def candidate_times(windows, count=10):
     return starts[indices] + distances - cumulative[indices]
 
 
-def orientation_score(bat_axis, ball_velocity):
-    speed = np.linalg.norm(ball_velocity)
-    return float(1. - np.clip(abs(bat_axis @ ball_velocity) / speed, 0., 1.)) if speed else 0.
-
-
-def choose_candidate(candidates, elapsed, reaction_time):
-    feasible = [candidate for candidate in candidates
-                if candidate['start_delay'] >= elapsed + reaction_time]
-    return max(feasible, key=lambda candidate: candidate['score'], default=None)
-
-
 def interpolate(plan, elapsed):
     times, positions = plan['times'], plan['positions']
     if elapsed <= times[0]:
@@ -113,7 +102,6 @@ class SwingReachability(Node):
         self.pitch = None
         self.motion = None
         self.seen = set()
-        self.executed = set()
         self.state = 'IDLE'
         self.last_clock_ns = self.get_clock().now().nanoseconds
         self.timer = self.create_timer(self.model.dt, self.update)
@@ -147,7 +135,7 @@ class SwingReachability(Node):
             self.result(pitch, False)
             self.get_logger().warning(f'Pitch {pitch.pitch_id}: BUSY; current motion will finish first')
             return
-        self.pitch, self.pitch_key = pitch, key
+        self.pitch = pitch
         self.release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
         self.contact_reported = False
         self.status('PLANNING', 'waiting for pitch-frame transform')
@@ -158,9 +146,12 @@ class SwingReachability(Node):
         release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
         landing = ground_time(position, velocity, acceleration, pitch.ground_z + pitch.ball_diameter / 2)
         end = landing if math.isfinite(landing) else self.horizon
-        windows = contact_windows(position, velocity, acceleration, translation,
-                                  self.model.reach_radius, np.nextafter(end, 0.))
-        times = candidate_times(windows, count)
+        if pitch.contact_time_s > 0:
+            times = [pitch.contact_time_s] if pitch.contact_time_s < end else []
+        else:
+            windows = contact_windows(position, velocity, acceleration, translation,
+                                      self.model.reach_radius, np.nextafter(end, 0.))
+            times = candidate_times(windows, count)
         estimates, expired = [], 0
         self.full_plans_tried = 0
         preparation = self.model.Tready if self.mode == 'initial' else 0.
@@ -181,7 +172,6 @@ class SwingReachability(Node):
                                   'candidate_index': index, 'contact_time': float(arrival),
                                   'world_target': point, 'estimate_score': score})
         estimates.sort(key=lambda item: item['estimate_score'], reverse=True)
-        self.estimates = estimates
         self.get_logger().info(f'{len(estimates)}/{len(times)} contact-pose estimates passed; checking ranked motions')
         for candidate in estimates:
             if self.cancel.is_set():
@@ -199,8 +189,8 @@ class SwingReachability(Node):
                 expired += 1
                 continue
             plan.update(candidate, rotation=rotation, translation=translation)
-            return [plan], expired, len(times)
-        return [], expired, len(times)
+            return plan, expired, len(times)
+        return None, expired, len(times)
 
     def start_planning(self):
         stamp = Time.from_msg(self.pitch.header.stamp, clock_type=self.get_clock().clock_type)
@@ -214,13 +204,11 @@ class SwingReachability(Node):
                                    self.value('swing_duration_s'), self.reaction, self.value('candidate_count'))
 
     def finish_planning(self):
-        plans, expired, count = self.job.result()
+        chosen, expired, count = self.job.result()
         self.job = None
-        self.candidates = plans
         elapsed = (self.get_clock().now().nanoseconds - self.release_ns) / 1e9
-        chosen = choose_candidate(plans, elapsed, self.reaction)
-        if chosen is None:
-            reason = 'TOO LATE' if plans or expired else 'OUT OF RANGE'
+        if chosen is None or chosen['start_delay'] < elapsed + self.reaction:
+            reason = 'TOO LATE' if chosen is not None or expired else 'OUT OF RANGE'
             self.result(self.pitch, False)
             self.status('IDLE', reason)
             return
@@ -281,7 +269,6 @@ class SwingReachability(Node):
                 self.motion = None
                 self.status('IDLE', 'MISSED START')
             else:
-                self.executed.add(self.pitch_key)
                 self.status('SWINGING')
         if self.state == 'SWINGING':
             elapsed = (now_ns - self.start_ns) / 1e9

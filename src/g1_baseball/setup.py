@@ -37,7 +37,8 @@ setup(
             'twohand_trajectory = g1_baseball.twohand_trajectory:main',
             'baseball_sim = g1_baseball.baseball_sim:main',
             'swing_reachability = g1_baseball.swing_reachability:main',
-            'pitch_example = g1_baseball.pitch_examples:main'
+            'pitch_example = g1_baseball.pitch_examples:main',
+            'pitch_target = g1_baseball.pitch_target:main'
         ],
     },
 )

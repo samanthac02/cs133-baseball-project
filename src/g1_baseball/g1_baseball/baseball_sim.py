@@ -22,6 +22,8 @@ DEFAULTS = {
     'initial_velocity': [40., 0., 0.],
     'gravity': 9.81, 'ball_diameter': .074, 'ground_z': 0.,
     'marker_rate_hz': 60., 'release_delay_s': 0.,
+    'contact_time_s': 0., 'contact_position': [.6, .2, 1.1],
+    'exit_velocity': [2., 0., 1.2],
 }
 
 
@@ -30,12 +32,12 @@ def validated(values):
     for name in ('frame_id',):
         if not isinstance(c[name], str) or not c[name].strip() or c[name].startswith('/'):
             raise ValueError(f'{name} must be a nonempty TF frame without a leading slash')
-    for name in ('start_position', 'initial_velocity'):
+    for name in ('start_position', 'initial_velocity', 'contact_position', 'exit_velocity'):
         v = np.asarray(c[name], dtype=float)
         if v.shape != (3,) or not np.isfinite(v).all():
             raise ValueError(f'{name} must have three finite numbers')
         c[name] = v.copy()
-    for name in ('gravity', 'ball_diameter', 'ground_z', 'marker_rate_hz', 'release_delay_s'):
+    for name in ('gravity', 'ball_diameter', 'ground_z', 'marker_rate_hz', 'release_delay_s', 'contact_time_s'):
         if not math.isfinite(c[name]):
             raise ValueError(f'{name} must be finite')
     for name in ('ball_diameter', 'marker_rate_hz'):
@@ -45,6 +47,12 @@ def validated(values):
         raise ValueError('marker_rate_hz must be <= 1000')
     if c['release_delay_s'] < 0:
         raise ValueError('release_delay_s must be nonnegative')
+    if c['contact_time_s'] < 0:
+        raise ValueError('contact_time_s must be nonnegative (0 selects automatic contact)')
+    if c['contact_time_s'] > 0:
+        t = c['contact_time_s']
+        acceleration = np.array([0., 0., -c['gravity']])
+        c['initial_velocity'] = (c['contact_position'] - c['start_position'] - .5 * acceleration * t**2) / t
     if c['gravity'] < 0:
         raise ValueError('gravity must be nonnegative')
     if c['start_position'][2] < c['ground_z'] + c['ball_diameter'] / 2:
@@ -127,6 +135,7 @@ class BaseballSim(Node):
         pitch.acceleration = vector([0., 0., -config['gravity']])
         pitch.ball_diameter = config['ball_diameter']
         pitch.ground_z = config['ground_z']
+        pitch.contact_time_s = config['contact_time_s']
         self.pitch_pub.publish(pitch)
         self.publish_marker()
         if self.timer is not None:
@@ -152,10 +161,13 @@ class BaseballSim(Node):
         position, incoming = self.segment.state(elapsed)
         if np.linalg.norm(position - event['bat_position']) > self.config['ball_diameter'] / 2 + .025:
             return
-        direction = -incoming[:2]
-        speed = np.linalg.norm(direction)
-        direction = direction / speed if speed > 1e-6 else np.array([-1., 0.])
-        outgoing = np.array([1.5 * direction[0], 1.5 * direction[1], 1.2])
+        if self.config['contact_time_s'] > 0:
+            outgoing = self.config['exit_velocity'].copy()
+        else:
+            direction = -incoming[:2]
+            speed = np.linalg.norm(direction)
+            direction = direction / speed if speed > 1e-6 else np.array([-1., 0.])
+            outgoing = np.array([1.5 * direction[0], 1.5 * direction[1], 1.2])
         self.segment = Segment(elapsed, position, outgoing, max(self.config['gravity'], 1.5))
         self.hit = True
         self.get_logger().info(f'Pitch {self.pitch_id}: HIT; playing rebound animation')

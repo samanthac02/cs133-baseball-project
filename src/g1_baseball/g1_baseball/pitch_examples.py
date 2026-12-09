@@ -17,7 +17,7 @@ PRESETS = {
     'left3': ([.6, 2., 2.], [0., -.2, 0.], 5., 'reachable'),
     'left4': ([.6, 2., 1.5], [0., -.2, 0.], 5., 'reachable'),
     'left5': ([.4, 2., 1.8], [0., -.2, 0.], 5., 'reachable but goes through body'),
-    'left6': ([-.2, 2., 1.8], [.08, -.2, 0.], 5., 'reachable but weird jointss'),
+    'left6': ([-.2, 2., 1.8], [.08, -.2, 0.], 5., 'reachable but weird joints'),
     'right': ([.8, -1.6, 1.8], [0., .2, 0.], 5., 'reachable'),
     'edge_hit': ([-1.208, .85, 1.8], [.2, 0., 0.], 5., 'reachable near the boundary')
 }
@@ -26,7 +26,8 @@ PRESETS = {
 def settings(example):
     position, velocity, delay, _ = PRESETS[example]
     return {'frame_id': 'world', 'start_position': position, 'initial_velocity': velocity,
-            'gravity': GRAVITY, 'ball_diameter': .075, 'ground_z': 0., 'release_delay_s': delay}
+            'gravity': GRAVITY, 'ball_diameter': .075, 'ground_z': 0., 'release_delay_s': delay,
+            'contact_time_s': 0.}
 
 
 def call(node, service_type, name, request):
@@ -43,9 +44,9 @@ def call(node, service_type, name, request):
         node.destroy_client(client)
 
 
-def launch_example(node, example):
+def launch_pitch(node, values):
     parameters = [Parameter(name, value=value).to_parameter_msg()
-                  for name, value in settings(example).items()]
+                  for name, value in values.items()]
     response = call(node, SetParametersAtomically, '/baseball_sim/set_parameters_atomically',
                     SetParametersAtomically.Request(parameters=parameters))
     if not response.result.successful:
@@ -56,8 +57,12 @@ def launch_example(node, example):
     return response.message
 
 
+def launch_example(node, example):
+    return launch_pitch(node, settings(example))
+
+
 def main(args=None):
-    parser = argparse.ArgumentParser(description='Launch a hardcoded baseball example. Omit the name to list examples.')
+    parser = argparse.ArgumentParser()
     parser.add_argument('example', nargs='?', choices=PRESETS)
     selected = parser.parse_args(args).example
     if selected is None:

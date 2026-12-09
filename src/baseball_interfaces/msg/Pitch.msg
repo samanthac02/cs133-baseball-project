@@ -9,3 +9,5 @@ geometry_msgs/Vector3 acceleration
 # Launch-snapshot geometry for airborne reachability checks (metres).
 float64 ball_diameter
 float64 ground_z
+
+float64 contact_time_s
