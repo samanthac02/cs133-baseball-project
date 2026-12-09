@@ -95,6 +95,20 @@ class TrajectoryNode(Node):
 
         # Active joints in the pelvis-to-bat kinematic chain
         self.activenames = waistnames + rightnames + leftnames
+        
+        # Joint-motion penalties
+        joint_weights = {
+             'right_shoulder_pitch_joint': 1.0, 
+             'right_shoulder_roll_joint': 1.0,
+             'right_shoulder_yaw_joint': 1.0,
+             'left_shoulder_pitch_joint': 1.0,
+             'left_shoulder_roll_joint': 1.0,
+             'left_shoulder_yaw_joint': 1.0,
+             # 'left_wrist_roll_joint': 100.0,
+             # 'left_wrist_pitch_joint': 100.0,
+		}
+        self.ik_weights = np.array([joint_weights.get(name, 1.0) for name in self.activenames])
+		    
 
         self.activeindex = np.array([self.jointindex[name] for name in self.activenames])
 
@@ -378,10 +392,11 @@ class TrajectoryNode(Node):
         for _ in range(len(qa) + 1):
             if not np.any(free):
                 break
-            Jfree = J[:, free]
+            scale = 1.0 / np.sqrt(self.ik_weights[free])
+            Jfree = J[:, free] * scale
             remaining = xr - J[:, ~free] @ qdot[~free]
             A = Jfree @ Jfree.T + self.gamma**2 * np.eye(len(xr))
-            qdot[free] = Jfree.T @ np.linalg.solve(A, remaining)
+            qdot[free] = scale * (Jfree.T @ np.linalg.solve(A, remaining))
             violation = np.maximum(lower - qdot, qdot - upper)
             violation[~free] = -np.inf
             i = int(np.argmax(violation))
@@ -406,12 +421,13 @@ class TrajectoryNode(Node):
         for _ in range(len(qa) + 1):
             if not np.any(free):
                 break
-            Jfree = Jprimary[:, free]
+            scale = 1.0 / np.sqrt(self.ik_weights[free])
+            Jfree = Jprimary[:, free] * scale
             N = np.eye(np.count_nonzero(free)) - np.linalg.pinv(Jfree, rcond=1e-8) @ Jfree
-            projected = Jsecondary[:, free] @ N
+            projected = (Jsecondary[:, free] * scale) @ N
             A = projected @ projected.T + self.gamma**2 * np.eye(len(desired))
             correction = np.zeros(len(qa))
-            correction[free] = N @ projected.T @ np.linalg.solve(A, desired - Jsecondary @ qdot)
+            correction[free] = scale * (N @ projected.T @ np.linalg.solve(A, desired - Jsecondary @ qdot))
             if np.linalg.norm(correction) < 1e-10:
                 break
 
