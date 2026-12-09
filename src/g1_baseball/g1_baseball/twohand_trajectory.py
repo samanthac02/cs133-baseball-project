@@ -167,7 +167,7 @@ class TrajectoryNode(Node):
         pR, RR, _, _, RL, _ = self.both_fkin(self.qa_ready)
 
         self.pstart = pR.copy()
-        self.Rgrip = RR.T @ RL
+        self.Rgrip = RR.T @ RL      # ready-pose relationship
 
         # Changeable parameters (will be replaced with baseball)
         self.pcontact = np.array([0.792, 0.4, 0.104])
@@ -195,7 +195,7 @@ class TrajectoryNode(Node):
         self.planned = False
         self.stop_initialized = False
 
-        # Cartesian guide used only while planning the joint reference
+        # ------- Cartesian guide used only while planning the joint reference --------
         self.sweep_direction = 1.0
         self.radius_start = np.linalg.norm(self.pstart[:2])
         self.radius_contact = np.linalg.norm(self.pcontact[:2])
@@ -206,6 +206,7 @@ class TrajectoryNode(Node):
             raise ValueError('Contact position and velocity must be finite')
 
         if self.polar_guide:
+            # At the requested contact point, requested velo is split into radial, angular, and vertical components
             self.angle_start = np.arctan2(self.pstart[1], self.pstart[0])
             contact_angle = np.arctan2(self.pcontact[1], self.pcontact[0])
             travel = (self.sweep_direction * (contact_angle - self.angle_start)) % (2.0 * np.pi)
@@ -229,6 +230,7 @@ class TrajectoryNode(Node):
         hready = pR - RR @ np.array([0.0, 0.0, self.contact_distance])
         if self.shaft_contact @ (self.pcontact - hready) < 0.0:
             self.shaft_contact *= -1.0
+        # -----------------------------------------------------------------------------------------
 
         # Retain the chest preference when mapping the Cartesian guide
         pbody, Rbody, _, _ = self.torsochain.fkin(self.qa_ready[:3])
@@ -317,12 +319,13 @@ class TrajectoryNode(Node):
     def grip_task(self, qa):
         '''
         Ensure that both hands follow the bat
+        This is the primary task 
         '''
         pR, RR, JR, pL, RL, JL = self.both_fkin(qa)
         offset = RR @ self.left_offset
         grip_error = pR + offset - pL
         Rdesired = RR @ self.Rgrip
-        Jposition = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]
+        Jposition = JL[:3] - JR[:3] + self.skew(offset) @ JR[3:]    # the skew matrix represents cross products to account for sweet spot offset
         Jrotation = JL[3:] - JR[3:]
         J = np.vstack((Jposition, Jrotation))
         xr = self.lam * np.concatenate((grip_error, eR(Rdesired, RL)))
@@ -331,6 +334,7 @@ class TrajectoryNode(Node):
     def velocity_bounds(self, qa):
         '''
         Helper function to compute lower/upper bounds for active joints
+        We use this to enforce joint limits
         '''
         lower = np.maximum((self.qmin[self.activeindex] - qa) / self.dt, -self.qspeed[self.activeindex])
         upper = np.minimum((self.qmax[self.activeindex] - qa) / self.dt, self.qspeed[self.activeindex])
@@ -340,6 +344,8 @@ class TrajectoryNode(Node):
         '''
         Helper function to calculate inverse kinematics: solves the primary grip task and fix any joints that exceed a bound
         Uses a damped pseudoinverse
+        After each damped solve, this function finds the worst violating joint, fixes it at its allowable bound, removes that joint
+        from the free unknowns, and then resolves using the remaining joints
         '''
         lower, upper = self.velocity_bounds(qa)
         qdot = np.zeros(len(qa))
@@ -362,10 +368,13 @@ class TrajectoryNode(Node):
             free[i] = False
             limited = True
 
-        return np.clip(qdot, lower, upper), limited
+        return np.clip(qdot, lower, upper), limited     # returns the bounded qdot and whether the motion was limited or not
 
     def add_task(self, Jprimary, Jsecondary, desired, qa, qdot):
-        '''Add a lower priority task without changing the achieved primary velocity'''
+        '''
+        Add a lower priority task without changing the achieved primary velocity using the remaining DoFs
+        These make the secondary task
+        '''
         lower, upper = self.velocity_bounds(qa)
         qdot = qdot.copy()
         free = np.ones(len(qa), dtype=bool)
@@ -397,7 +406,7 @@ class TrajectoryNode(Node):
             free[fractions <= fraction + 1e-9] = False
             limited = True
 
-        return np.clip(qdot, lower, upper), limited
+        return np.clip(qdot, lower, upper), limited     # returns in same format as solve_ik()
 
     def sweetspot_reference(self, t):
         '''
@@ -409,28 +418,36 @@ class TrajectoryNode(Node):
             return spline5(t, self.Tcontact, self.pstart, self.pcontact, zero, self.vcontact, zero, zero)
 
         angle, angledot = spline5(t, self.Tcontact, self.angle_start, self.angle_contact, 0.0, self.angle_velocity_contact, 0.0, 0.0)
+
+        # intially, radius is held constant, and then changes through a quintic
         if t < self.Tradius:
             radius, radiusdot = self.radius_start, 0.0
         else:
             radius, radiusdot = spline5(t - self.Tradius, self.Tcontact - self.Tradius, self.radius_start, self.radius_contact, 0.0, self.radius_velocity_contact, 0.0, 0.0)
         height, heightdot = spline5(t, self.Tcontact, self.pstart[2], self.pcontact[2], 0.0, self.vcontact[2], 0.0, 0.0)
+
+        # Sweep of the bat during the swing is describe using radius around pelvis, angle, and height
         c, s = np.cos(float(angle)), np.sin(float(angle))
         pd = np.array([radius * c, radius * s, height])
         vd = np.array([radiusdot * c - radius * s * angledot, radiusdot * s + radius * c * angledot, heightdot])
         return pd, vd
 
     def planning_posture(self, Jprimary, qa, qdot, t, pR, RR, JR):
-        # Shape the mapped configuration while preserving grip and sweet spot velocity
+        '''
+        Helper function to shape the mapped configuration while preserving grip and sweet spot velocity
+        Blends between keeping a hand anchor in front of the torso and shaping the desired contact shaft direction
+        '''
         hbody, hbodydot = goto5(np.clip(t, 0.0, self.Tchest), self.Tchest, self.hready_body, self.hchest_body)
         pbody, Rbody, Jvbody, Jwbody = self.torsochain.fkin(qa[:3])
         target_offset = Rbody @ hbody
         bat_offset = RR @ np.array([0.0, 0.0, self.contact_distance])
-        h = pR - bat_offset
-        Jhand = JR[:3] + self.skew(bat_offset) @ JR[3:]
+        h = pR - bat_offset     # inferred right-hand position
+        Jhand = JR[:3] + self.skew(bat_offset) @ JR[3:]    # skew used because of the sweet spot offset that needs to be accounted for
         Jtarget = np.zeros((3, len(qa)))
         Jtarget[:, :3] = Jvbody - self.skew(target_offset) @ Jwbody
         hand_rate = Rbody @ hbodydot + self.lam_hand * (pbody + target_offset - h)
         E = RR[:, :2]
+        # Control shaft tile while leaving the rotation around the shaft free
         Jshaft = E.T @ JR[3:]
         shaft_rate = E.T @ (self.lam_orientation * np.cross(RR[:, 2], self.shaft_contact))
         blend, _ = goto5(np.clip(t - self.Thandoff_start, 0.0, self.Thandoff_end - self.Thandoff_start), self.Thandoff_end - self.Thandoff_start, 0.0, 1.0)
@@ -440,6 +457,11 @@ class TrajectoryNode(Node):
         return self.add_task(Jprimary, J, xr, qa, qdot)[0]
 
     def planning_command(self, qa, pd, vd, t):
+        '''
+        Helper function for moving between the planning hierarchies as time progresses
+        During the first interval: primary task remains but secondary goal to keep hands near loaded torso-relative location and no shaft tilt rate
+        During second interval: Same primary task but secondary goal to follow the Cartesian sweet-spot guide and chest-hand and shaft-direction preferences
+        '''
         Jg, grip_rate, pR, RR, JR, _, _, _ = self.grip_task(qa)
         qdot, _ = self.solve_ik(Jg, grip_rate, qa)
 
@@ -460,14 +482,20 @@ class TrajectoryNode(Node):
             E = RR[:, :2]
             Jshaft = E.T @ JR[3:]
             Jprimary = np.vstack((Jg, Jhand_relative))
+            # First stage
             return self.add_task(Jprimary, Jshaft, np.zeros(2), qa, qdot)[0]
 
         qdot, _ = self.add_task(Jg, JR[:3], vd + self.lam * (pd - pR), qa, qdot)
+        # Second stage
         return self.planning_posture(np.vstack((Jg, JR[:3])), qa, qdot, t, pR, RR, JR)
 
     def plan_swing(self):
         '''
+        Helper function that selects the best possible endpoint to hit the contact position at the desired velocity
         Map the existing sweep to a consistent sequence of joint configurations
+        Priority list: 
+        1. Sweet spot position errors
+        2. Better shaft alignment
         '''
         self.get_logger().info('Planning grip-preserving contact joint spline')
         qa = self.qa_ready.copy()
@@ -476,7 +504,7 @@ class TrajectoryNode(Node):
         last_valid = qa.copy()
         last_velocity = np.zeros(len(qa))
         candidates = [qa.copy()]
-        count = int(np.ceil(self.Tcontact / self.dt))
+        count = int(np.ceil(self.Tcontact / self.dt))   # Simulates ~330 planning steps
 
         for k in range(count):
             t = k * self.dt
@@ -485,11 +513,12 @@ class TrajectoryNode(Node):
             qdot = self.planning_command(qa, pd, vd, t)
             qa = np.clip(qa + step * qdot, self.qmin[self.activeindex], self.qmax[self.activeindex])
 
-            if self.valid_grip_candidate(qa):
+            if self.valid_grip_candidate(qa):   # Checks if the grip remains intact as required
                 candidates.append(qa.copy())
                 last_valid, last_velocity = qa.copy(), qdot.copy()
 
             if t < self.Twaypoint <= t + step + 1e-9:
+                # save the waypoint midway through the proposed motion
                 self.qwaypoint = last_valid.copy()
                 self.qdotwaypoint = last_velocity.copy()
 
@@ -543,12 +572,16 @@ class TrajectoryNode(Node):
         self.get_logger().info(f'Planned contact position error={1000*np.linalg.norm(pR - self.pcontact):.2f} mm')
         self.get_logger().info('Planned contact velocity: ' + np.array2string(JR[:3] @ self.qdotcontact, precision=4))
 
+        # This is the case where the point is unreachable --> robot performs its closest swing
         if np.linalg.norm(pR - self.pcontact) > self.contact_position_tolerance:
             self.get_logger().warn('Target was not reached by the local planner; executing the best grip-preserving endpoint found')
 
         self.planned = True
 
     def contact_reference(self, t):
+        '''
+        Helper function to construct the joint splines
+        '''
         t = float(np.clip(t, 0.0, self.Tcontact))
         zero = np.zeros(len(self.qa_ready))
         if not self.use_swing_waypoint:
@@ -559,6 +592,7 @@ class TrajectoryNode(Node):
 
     def initialize_stop(self, qa, qdot):
         '''
+        Helper function to capture the computed joint state and actually reached joint velocity at contact
         Start the stop from the actual contact position and incoming velocity
         '''
         self.qstop_start = qa.copy()
@@ -570,7 +604,8 @@ class TrajectoryNode(Node):
 
     def stopping_reference(self, t):
         '''
-        Integrate the contact joint velocity with a smooth decrease to zero - follow through proxy
+        Integrate the contact joint velocity with a smooth decrease to zero 
+        This makes the follow through of the swing smooth - continues the incoming direction while reducing its speed
         '''
         u = float(np.clip(t / self.Tstop, 0.0, 1.0))
         qref = self.qstop_start + self.Tstop * self.qstop_velocity * (u - u**3 + 0.5 * u**4)
@@ -582,10 +617,13 @@ class TrajectoryNode(Node):
         Primary task keeps the hands attached and secondary task follows the joints
         '''
         Jg, grip_rate, _, _, _, _, _, _ = self.grip_task(qa)
+        # Solve the primary task
         qdot, limited = self.solve_ik(Jg, grip_rate, qa)
         preferred = reference_velocity + self.lam_joint * (qref - qa)
+
+        # Solve the secondary task
         qdot, secondary_limited = self.add_task(Jg, np.eye(len(qa)), preferred, qa, qdot)
-        return qdot, limited or secondary_limited
+        return qdot, limited or secondary_limited   # note whether one of the tasks was limited by joint angles
 
     def publish_contact_target(self):
         '''
@@ -664,6 +702,9 @@ class TrajectoryNode(Node):
         )
 
     def valid_grip_candidate(self, qa):
+        '''
+        Helper function to ensure that the grip remains valid
+        '''
         if not np.all(np.isfinite(qa)):
             return False
         if np.any(qa < self.qmin[self.activeindex]) or np.any(qa > self.qmax[self.activeindex]):
@@ -675,6 +716,10 @@ class TrajectoryNode(Node):
         return np.linalg.norm(grip_error) <= self.grip_position_tolerance and angle <= self.grip_orientation_tolerance
 
     def skew(self, v):
+        '''
+        Helper function to a turn a 3D vector into a matrix that performs a cross product
+        Used to help account for how rotating the bat or torso moves a point located away from its frame origin
+        '''
         x, y, z = v
         return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
 
@@ -748,6 +793,8 @@ class TrajectoryNode(Node):
                 self.stop('Joint tracking failed: ' + str(error))
                 return
             qc = self.qc.copy()
+
+            # integrate the active joint velocities
             qc[self.activeindex] = qa + self.dt * qadot
             qcdot = np.zeros(self.N)
             qcdot[self.activeindex] = qadot
