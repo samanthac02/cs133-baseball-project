@@ -46,20 +46,17 @@ class SwingModel(TrajectoryNode):
         if require_hit and planned_error > self.contact_position_tolerance:
             return None
         step = self.dt
-        times, positions, velocities = [], [], []
+        times, positions = [], []
         preparation = self.Tready if prepare else 0.
         if prepare:
             if not self.preparation_valid:
                 return None
             times.extend(self.preparation_times)
             positions.extend(self.preparation_positions)
-            velocities.extend(self.preparation_velocities)
         qa = self.qa_ready.copy()
         times.append(preparation)
         positions.append(self.qready.copy())
-        velocities.append(np.zeros(self.N))
         score = None
-        contact = None
         try:
             for stopping, length in ((False, duration), (True, self.Tstop + self.Thold)):
                 phase_times = np.linspace(0., length, math.ceil(length / step) + 1)
@@ -74,11 +71,10 @@ class SwingModel(TrajectoryNode):
                             or not np.isfinite(qdot).all()
                             or np.any(abs(qdot) > self.qspeed[self.activeindex] + 1e-8)):
                         return None
-                    q, v = self.q0.copy(), np.zeros(self.N)
-                    q[self.activeindex], v[self.activeindex] = qa, qdot
+                    q = self.q0.copy()
+                    q[self.activeindex] = qa
                     times.append(preparation + (duration if stopping else 0.) + t)
                     positions.append(q)
-                    velocities.append(v)
                 if not stopping:
                     p, R, J, _, _, _ = self.both_fkin(qa)
                     miss_distance = float(np.linalg.norm(p - target))
@@ -89,12 +85,9 @@ class SwingModel(TrajectoryNode):
                     
                     speed = np.linalg.norm(incoming)
                     score = float(1. - np.clip(abs(R[:, 2] @ incoming) / speed, 0., 1.)) if speed else 0.
-                    contact = p.copy()
                     self.initialize_stop(qa, qdot)
         finally:
             self.dt = step
         return {'times': np.array(times), 'positions': np.array(positions),
-                'velocities': np.array(velocities), 'score': score,
-                'contact_position': contact, 'contact_offset': preparation + duration, 
-                'miss_distance': float(np.linalg.norm(contact - target)), 
-                'velocity_error': velocity_error, 'verified_hit': verified_hit}
+                'score': score, 'contact_offset': preparation + duration,
+                'miss_distance': miss_distance, 'verified_hit': verified_hit}

@@ -100,8 +100,6 @@ class TrajectoryNode(Node):
 
         self.rightcolumns = np.arange(10)
         self.leftcolumns = np.array([0, 1, 2, 10, 11, 12, 13, 14, 15, 16])
-        
-        self.elbowcolumns = np.array([self.activenames.index('right_elbow_joint'), self.activenames.index('left_elbow_joint')])
 
         self.rightchain = self.make_chain(urdf_file, 'bat_tip', waistnames + rightnames + [self.slidername])
         self.leftchain = self.make_chain(urdf_file, 'left_grip', waistnames + leftnames)
@@ -188,7 +186,6 @@ class TrajectoryNode(Node):
         self.lam_orientation = 2.0
 
         # Use one mapped intermediate pose to retain the existing swing shape
-        self.use_swing_waypoint = True
         self.Twaypoint = 0.30 * self.Tcontact
         self.plan_iterations = 300
         self.plan_position_tolerance = 0.001
@@ -491,7 +488,7 @@ class TrajectoryNode(Node):
         Jg, grip_rate, pR, RR, JR, _, _, _ = self.grip_task(qa)
         qdot, _ = self.solve_ik(Jg, grip_rate, qa)
 
-        if self.use_swing_waypoint and t <= self.Twaypoint:
+        if t <= self.Twaypoint:
             # Keep the hands near their loaded position
             pbody, Rbody, Jvbody, Jwbody = self.torsochain.fkin(qa[:3])
             target_offset = Rbody @ self.hready_body
@@ -610,8 +607,6 @@ class TrajectoryNode(Node):
         '''
         t = float(np.clip(t, 0.0, self.Tcontact))
         zero = np.zeros(len(self.qa_ready))
-        if not self.use_swing_waypoint:
-            return spline5(t, self.Tcontact, self.qa_ready, self.qcontact, zero, self.qdotcontact, zero, zero)
         if t < self.Twaypoint:
             return spline5(t, self.Twaypoint, self.qa_ready, self.qwaypoint, zero, self.qdotwaypoint, zero, zero)
         return spline5(t - self.Twaypoint, self.Tcontact - self.Twaypoint, self.qwaypoint, self.qcontact, self.qdotwaypoint, self.qdotcontact, zero, zero)

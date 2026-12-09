@@ -141,10 +141,9 @@ class SwingReachability(Node):
         self.contact_reported = False
         self.status('PLANNING', 'waiting for pitch-frame transform')
 
-    def plan_candidates(self, pitch, rotation, translation, duration, reaction, count):
+    def plan_candidates(self, pitch, rotation, translation, duration, count):
         position, velocity, acceleration = [np.array([v.x, v.y, v.z]) for v in
             (pitch.release_position, pitch.initial_velocity, pitch.acceleration)]
-        release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
         landing = ground_time(position, velocity, acceleration, pitch.ground_z + pitch.ball_diameter / 2)
         end = landing if math.isfinite(landing) else self.horizon
         latest = np.nextafter(end, 0.)
@@ -189,7 +188,7 @@ class SwingReachability(Node):
         estimates = []
         for arrival in hit_times:
             if self.cancel.is_set():
-                return None, 0
+                return None
             item = candidate(arrival)
             score = self.model.estimate(item['target'], item['incoming'], duration)
             if score is not None:
@@ -200,17 +199,17 @@ class SwingReachability(Node):
 
         for item in estimates:
             if self.cancel.is_set():
-                return None, 0
+                return None
             plan = evaluate(item, require_hit=True)
             if plan is not None:
-                return plan, len(hit_times)
+                return plan
 
         # Second pass: bypass the coarse estimate and evaluate
         # all fallback candidates using the full planner.
         best_miss = None
         for arrival in fallback_times:
             if self.cancel.is_set():
-                return None, 0
+                return None
 
             plan = evaluate(candidate(arrival), require_hit=False)
             if plan is None:
@@ -219,21 +218,15 @@ class SwingReachability(Node):
             # A full evaluation may discover a hit that the coarse
             # estimate rejected. Prefer it over any miss.
             if plan['verified_hit']:
-                return plan, len(fallback_times)
+                return plan
 
             if (best_miss is None
                 or (plan['miss_distance'], -plan['score'])
                 < (best_miss['miss_distance'], -best_miss['score'])):
                 best_miss = plan
 
-        return best_miss, len(fallback_times)
+        return best_miss
 
-    def rank(self, item):
-        miss = item['estimate_miss']
-        if miss <= self.model.contact_position_tolerance:
-            return (0, -item['estimate_score'], miss)
-        return (1, miss, -item['estimate_score'])
-    
     def start_planning(self):
         stamp = Time.from_msg(self.pitch.header.stamp, clock_type=self.get_clock().clock_type)
         transform = self.buffer.lookup_transform(self.pitch.header.frame_id, 'pelvis', stamp).transform
@@ -243,10 +236,10 @@ class SwingReachability(Node):
         self.reaction = self.value('reaction_time')
         self.horizon = self.value('prediction_horizon_s')
         self.job = self.pool.submit(self.plan_candidates, self.pitch, rotation, translation,
-                                   self.value('swing_duration_s'), self.reaction, self.value('candidate_count'))
+                                   self.value('swing_duration_s'), self.value('candidate_count'))
 
     def finish_planning(self):
-        chosen, count = self.job.result()
+        chosen = self.job.result()
         self.job = None
         elapsed = (self.get_clock().now().nanoseconds - self.release_ns) / 1e9
         if chosen is None or chosen['start_delay'] < elapsed + self.reaction:
