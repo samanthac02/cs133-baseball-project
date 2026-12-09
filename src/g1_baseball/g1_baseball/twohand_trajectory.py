@@ -22,7 +22,7 @@ from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
 
 from ament_index_python.packages import get_package_share_directory
-from hw5code.KinematicChain import KinematicChain
+from g1_baseball.KinematicChain import KinematicChain, JointType, parse_HTML
 from utils.TransformHelpers import *
 from utils.TrajectoryUtils import *
 
@@ -38,10 +38,11 @@ from utils.TrajectoryUtils import *
 class TrajectoryNode(Node):
 
     # Initialization
-    def __init__(self, name, future):
+    def __init__(self, name, future, offline=False):
         # Initialize the node and store the future object
         super().__init__(name)
         self.future = future
+        self.offline = offline
 
         ##############################################################
         # INITIALIZE YOUR TRAJECTORY DATA!
@@ -102,9 +103,9 @@ class TrajectoryNode(Node):
         
         self.elbowcolumns = np.array([self.activenames.index('right_elbow_joint'), self.activenames.index('left_elbow_joint')])
 
-        self.rightchain = KinematicChain(self, 'pelvis', 'bat_tip', waistnames + rightnames + [self.slidername])
-        self.leftchain = KinematicChain(self, 'pelvis', 'left_grip', waistnames + leftnames)
-        self.torsochain = KinematicChain(self, 'pelvis', 'torso_link', waistnames)
+        self.rightchain = self.make_chain(urdf_file, 'bat_tip', waistnames + rightnames + [self.slidername])
+        self.leftchain = self.make_chain(urdf_file, 'left_grip', waistnames + leftnames)
+        self.torsochain = self.make_chain(urdf_file, 'torso_link', waistnames)
 
         # Physical position and velocity limits from the URDF
         self.qmin = np.full(self.N, -np.inf)
@@ -195,52 +196,7 @@ class TrajectoryNode(Node):
         self.planned = False
         self.stop_initialized = False
 
-        # ------- Cartesian guide used only while planning the joint reference --------
-        self.sweep_direction = 1.0
-        self.radius_start = np.linalg.norm(self.pstart[:2])
-        self.radius_contact = np.linalg.norm(self.pcontact[:2])
-        self.polar_guide = min(self.radius_start, self.radius_contact) > 1e-6
-        self.Tradius = 0.35 * self.Tcontact
-
-        if not np.all(np.isfinite(self.pcontact)) or not np.all(np.isfinite(self.vcontact)):
-            raise ValueError('Contact position and velocity must be finite')
-
-        if self.polar_guide:
-            # At the requested contact point, requested velo is split into radial, angular, and vertical components
-            self.angle_start = np.arctan2(self.pstart[1], self.pstart[0])
-            contact_angle = np.arctan2(self.pcontact[1], self.pcontact[0])
-            travel = (self.sweep_direction * (contact_angle - self.angle_start)) % (2.0 * np.pi)
-            self.angle_contact = self.angle_start + self.sweep_direction * travel
-            radial = self.pcontact[:2] / self.radius_contact
-            tangent = np.array([-radial[1], radial[0]])
-            self.radius_velocity_contact = radial @ self.vcontact[:2]
-            angular_speed = self.sweep_direction * (tangent @ self.vcontact[:2]) / self.radius_contact
-            self.angle_velocity_contact = self.sweep_direction * np.clip(angular_speed, 0.0, 2.5 * travel / self.Tcontact)
-
-        # Choose a horizontal shaft direction perpendicular to the strike
-        speed = np.linalg.norm(self.vcontact)
-        direction = self.vcontact if speed > 1e-8 else self.pcontact - self.pstart
-        if np.linalg.norm(direction) < 1e-8:
-            direction = np.array([1.0, 0.0, 0.0])
-        self.hit_direction = direction / np.linalg.norm(direction)
-        self.shaft_contact = np.cross(self.hit_direction, np.array([0.0, 0.0, 1.0]))
-        if np.linalg.norm(self.shaft_contact) < 1e-8:
-            self.shaft_contact = np.array([1.0, 0.0, 0.0])
-        self.shaft_contact /= np.linalg.norm(self.shaft_contact)
-        hready = pR - RR @ np.array([0.0, 0.0, self.contact_distance])
-        if self.shaft_contact @ (self.pcontact - hready) < 0.0:
-            self.shaft_contact *= -1.0
-        # -----------------------------------------------------------------------------------------
-
-        # Retain the chest preference when mapping the Cartesian guide
-        pbody, Rbody, _, _ = self.torsochain.fkin(self.qa_ready[:3])
-        self.hready_body = Rbody.T @ (hready - pbody)
-        self.hchest_body = self.hready_body.copy()
-        self.hchest_body[0] = max(self.hchest_body[0], 0.32)
-        self.hchest_body[2] = max(self.hchest_body[2], 0.20)
-        self.Tchest = 0.25 * self.Tcontact
-        self.Thandoff_start = 0.35 * self.Tcontact
-        self.Thandoff_end = 0.70 * self.Tcontact
+        self.configure_contact(self.pcontact, self.vcontact)
 
         # Contact diagnostics
         self.contact_checked = False
@@ -250,11 +206,16 @@ class TrajectoryNode(Node):
         self.grip_orientation_tolerance = np.radians(5.0)
         self.orientation_tolerance = np.radians(5.0)
         self.last_limit_warning = -np.inf
-        self.get_logger().info('Contact point [pelvis, m]: ' + np.array2string(self.pcontact, precision=3))
-        self.get_logger().info('Contact velocity [pelvis, m/s]: ' + np.array2string(self.vcontact, precision=3))
+        if not offline:
+            self.get_logger().info('Contact point [pelvis, m]: ' + np.array2string(self.pcontact, precision=3))
+            self.get_logger().info('Contact velocity [pelvis, m/s]: ' + np.array2string(self.vcontact, precision=3))
 
         ##############################################################
         # SETUP THE LOGISTICS OF THE NODE
+
+        if offline:
+            self.dt = 0.01
+            return
 
         # Add the publisher to send joint commands
         self.pubjoint = self.create_publisher(
@@ -284,6 +245,71 @@ class TrajectoryNode(Node):
             "Running with dt of %f seconds (%fHz)"
             % (self.dt, 1/self.dt)
         )
+
+    def make_chain(self, urdf_file, tip, names):
+        if not self.offline:
+            return KinematicChain(self, 'pelvis', tip, names)
+        chain = KinematicChain.__new__(KinematicChain)
+        chain.node = self
+        chain.chain = parse_HTML(self, Path(urdf_file).read_text(), 'pelvis', tip)
+        active = [step for step in chain.chain if step.type != JointType.FIXED]
+        for index, step in enumerate(active):
+            step.dof = index
+        chain.dofs = len(active)
+        return chain
+
+    def configure_contact(self, position, velocity, duration=None, incoming_velocity=None):
+        self.pcontact = np.asarray(position, dtype=float).copy()
+        self.vcontact = np.asarray(velocity, dtype=float).copy()
+        if duration is not None:
+            self.Tcontact = float(duration)
+        self.Twaypoint = 0.30 * self.Tcontact
+        self.planned = False
+        self.stop_initialized = False
+        self.sweep_direction = 1.0
+        self.radius_start = np.linalg.norm(self.pstart[:2])
+        self.radius_contact = np.linalg.norm(self.pcontact[:2])
+        self.polar_guide = min(self.radius_start, self.radius_contact) > 1e-6
+        self.Tradius = 0.35 * self.Tcontact
+
+        if not np.all(np.isfinite(self.pcontact)) or not np.all(np.isfinite(self.vcontact)):
+            raise ValueError('Contact position and velocity must be finite')
+
+        if self.polar_guide:
+            self.angle_start = np.arctan2(self.pstart[1], self.pstart[0])
+            contact_angle = np.arctan2(self.pcontact[1], self.pcontact[0])
+            travel = (self.sweep_direction * (contact_angle - self.angle_start)) % (2.0 * np.pi)
+            self.angle_contact = self.angle_start + self.sweep_direction * travel
+            radial = self.pcontact[:2] / self.radius_contact
+            tangent = np.array([-radial[1], radial[0]])
+            self.radius_velocity_contact = radial @ self.vcontact[:2]
+            angular_speed = self.sweep_direction * (tangent @ self.vcontact[:2]) / self.radius_contact
+            self.angle_velocity_contact = self.sweep_direction * np.clip(angular_speed, 0.0, 2.5 * travel / self.Tcontact)
+
+        speed = np.linalg.norm(self.vcontact)
+        direction = self.vcontact if speed > 1e-8 else self.pcontact - self.pstart
+        if incoming_velocity is not None and np.linalg.norm(incoming_velocity) > 1e-8:
+            direction = np.asarray(incoming_velocity)
+        if np.linalg.norm(direction) < 1e-8:
+            direction = np.array([1.0, 0.0, 0.0])
+        self.hit_direction = direction / np.linalg.norm(direction)
+        self.shaft_contact = np.cross(self.hit_direction, np.array([0.0, 0.0, 1.0]))
+        if np.linalg.norm(self.shaft_contact) < 1e-8:
+            self.shaft_contact = np.array([1.0, 0.0, 0.0])
+        self.shaft_contact /= np.linalg.norm(self.shaft_contact)
+        hready = self.pstart - self.both_fkin(self.qa_ready)[1] @ np.array([0.0, 0.0, self.contact_distance])
+        if self.shaft_contact @ (self.pcontact - hready) < 0.0:
+            self.shaft_contact *= -1.0
+
+        pbody, Rbody, _, _ = self.torsochain.fkin(self.qa_ready[:3])
+        self.hready_body = Rbody.T @ (hready - pbody)
+        self.hchest_body = self.hready_body.copy()
+        self.hchest_body[0] = max(self.hchest_body[0], 0.32)
+        self.hchest_body[2] = max(self.hchest_body[2], 0.20)
+        self.Tchest = 0.25 * self.Tcontact
+        self.Thandoff_start = 0.35 * self.Tcontact
+        self.Thandoff_end = 0.70 * self.Tcontact
+
 
     # Shutdown
     def shutdown(self):

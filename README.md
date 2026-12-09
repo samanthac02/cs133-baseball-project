@@ -39,3 +39,8 @@ ros2 run g1_baseball trajectory
 ```sh
 ros2 run g1_baseball twohand_trajectory
 ```
+
+### Reachability
+Terminal 1: ros2 launch g1_baseball baseball.launch.py rviz:=true
+Terminal 2: ros2 run g1_baseball swing_reachabillity
+Terminal 3: ros2 service call /baseball/launch std_srvs/srv/Trigger '{}'
