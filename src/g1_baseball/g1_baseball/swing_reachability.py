@@ -146,15 +146,32 @@ class SwingReachability(Node):
         release_ns = pitch.header.stamp.sec * 10**9 + pitch.header.stamp.nanosec
         landing = ground_time(position, velocity, acceleration, pitch.ground_z + pitch.ball_diameter / 2)
         end = landing if math.isfinite(landing) else self.horizon
+        preparation = self.model.Tready if self.mode == 'initial' else 0.
+        count = max(2, int(count))
         if pitch.contact_time_s > 0:
             times = [pitch.contact_time_s] if pitch.contact_time_s < end else []
         else:
+            # Retain the original potential-hit candidates
             windows = contact_windows(position, velocity, acceleration, translation,
                                       self.model.reach_radius, np.nextafter(end, 0.))
-            times = candidate_times(windows, count)
+            inside_times = candidate_times(windows, count)
+
+            # Also consider attempts outside the reach sphere
+            elapsed = (self.get_clock.now().nanoseconds - release_ns) / 1e9
+            earliest = max(0., elapsed + reaction + duration + preparation)
+            latest = np.nextafter(end, 0.)
+
+            extra_times = np.array([])
+            if earliest < latest: 
+                extra_times = np.linspace(earliest, latest, count)
+                d = position - translation
+                roots = real_roots([np.dot(d, velocity), np.dot(velocity, velocity) + np.dot(d, acceleration), 1.5 * np.dot(velocity, acceleration), 0.5 * np.dot(acceleration, acceleration)])
+                roots = roots[(roots >= earliest) & (roots <= latest)]
+                extra_times = np.r_[extra_times, roots]
+            times = np.unique(np.r_[inside_times, extra_times])
+
         estimates, expired = [], 0
         self.full_plans_tried = 0
-        preparation = self.model.Tready if self.mode == 'initial' else 0.
         for index, arrival in enumerate(times):
             if self.cancel.is_set():
                 break
@@ -166,12 +183,18 @@ class SwingReachability(Node):
             point = position + velocity * arrival + .5 * acceleration * arrival**2
             target = rotation.T @ (point - translation)
             incoming = rotation.T @ (velocity + acceleration * arrival)
-            score = self.model.estimate(target, incoming, duration)
-            if score is not None:
-                estimates.append({'target': target, 'incoming': incoming, 'start_delay': delay,
-                                  'candidate_index': index, 'contact_time': float(arrival),
-                                  'world_target': point, 'estimate_score': score})
-        estimates.sort(key=lambda item: item['estimate_score'], reverse=True)
+            estimate = self.model.estimate(target, incoming, duration)
+            if estimate is None: 
+                continue
+            miss_distance, alignment = estimate
+            estimates.append({'target': target, 'incoming': incoming, 'start_delay': delay,
+                                'candidate_index': index, 'contact_time': float(arrival),
+                                'world_target': point, 'estimate_score': alignment, 
+                                'estimate_miss': miss_distance})
+
+        # Prefer predicted hits; otherwise prefer the smallest miss
+        # Among predicted hits, preserve the alignment preference
+        estimates.sort(key=self.rank)
         self.get_logger().info(f'{len(estimates)}/{len(times)} contact-pose estimates passed; checking ranked motions')
         for candidate in estimates:
             if self.cancel.is_set():
@@ -192,6 +215,12 @@ class SwingReachability(Node):
             return plan, expired, len(times)
         return None, expired, len(times)
 
+    def rank(self, item):
+        miss = item['estimate_miss']
+        if miss <= self.model.contact_position_tolerance:
+            return (0, -item['estimate_score'], miss)
+        return (1, miss, -item['estimate_score'])
+    
     def start_planning(self):
         stamp = Time.from_msg(self.pitch.header.stamp, clock_type=self.get_clock().clock_type)
         transform = self.buffer.lookup_transform(self.pitch.header.frame_id, 'pelvis', stamp).transform
@@ -208,11 +237,13 @@ class SwingReachability(Node):
         self.job = None
         elapsed = (self.get_clock().now().nanoseconds - self.release_ns) / 1e9
         if chosen is None or chosen['start_delay'] < elapsed + self.reaction:
-            reason = 'TOO LATE' if chosen is not None or expired else 'OUT OF RANGE'
+            reason = 'TOO LATE' if chosen is not None or expired else 'NO VALID SWING'
             self.result(self.pitch, False)
             self.status('IDLE', reason)
             return
         self.motion = chosen
+        self.get_logger().info(f"Scheduled swing: predicted miss distance="
+                               f"{1000 * chosen['miss_distance']:.1f} mm")
         self.start_ns = self.release_ns + round(chosen['start_delay'] * 1e9)
         self.result(self.pitch, True, self.start_ns)
         self.status('WAITING', f"candidate {chosen['candidate_index'] + 1}/{count}; "
