@@ -11,7 +11,7 @@ from std_srvs.srv import Trigger
 GRAVITY = .01792
 
 PRESETS = {
-    'straight': ([2.4, .4, 1.6], [-.2444, 0., 0.], 5., 'reachable'),
+    'straight': ([2.4, 0.4, 1.6], [-.25, 0., 0.], 5., 'reachable'),
     'left1': ([.6, 2., 1.8], [0., -.2, 0.], 5., 'reachable'),
     'left2': ([.8, 2., 1.8], [0., -.2, 0.], 5., 'reachable'),
     'left3': ([.6, 2., 2.], [0., -.2, 0.], 5., 'reachable'),

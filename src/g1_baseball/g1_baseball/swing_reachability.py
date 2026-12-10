@@ -85,6 +85,11 @@ class SwingReachability(Node):
                             'swing_duration_s': self.model.Tcontact, 'candidate_count': 10,
                             'prediction_horizon_s': 30., 'max_start_lateness_s': .05}.items():
             self.declare_parameter(name, value)
+        # Bat velocity at contact [m/s, pelvis frame]; used to plan and check the swing,
+        # and sent with the hit as the ball's exit velocity. Read at the start of each pitch.
+        self.default_strike_velocity = self.model.strike_velocity.copy()
+        self.declare_parameter('strike_velocity', [float(v) for v in self.default_strike_velocity])
+        self.strike_velocity = self.default_strike_velocity.copy()
         self.mode = self.value('start_mode')
         self.rest = self.model.q0.copy() if self.mode == 'initial' else self.model.qready.copy()
         self.position, self.velocity = self.rest.copy(), np.zeros(self.model.N)
@@ -233,6 +238,12 @@ class SwingReachability(Node):
         p, q = transform.translation, transform.rotation
         rotation = R_from_quat(np.array([q.x, q.y, q.z, q.w]))
         translation = np.array([p.x, p.y, p.z])
+        strike = np.asarray(self.value('strike_velocity'), dtype=float)
+        if strike.shape != (3,) or not np.all(np.isfinite(strike)):
+            raise ValueError('strike_velocity must be 3 finite numbers [x, y, z] in m/s')
+        self.strike_velocity = strike
+        self.model.strike_velocity = strike.copy()
+        self.get_logger().info('Strike velocity [pelvis, m/s]: ' + np.array2string(strike, precision=3))
         self.reaction = self.value('reaction_time')
         self.horizon = self.value('prediction_horizon_s')
         self.job = self.pool.submit(self.plan_candidates, self.pitch, rotation, translation,
@@ -321,9 +332,13 @@ class SwingReachability(Node):
                     (self.pitch.release_position, self.pitch.initial_velocity, self.pitch.acceleration)]
                 distance = np.linalg.norm(world - (p0 + v0 * t + .5 * a * t**2))
                 if distance <= self.pitch.ball_diameter / 2 + .025:
-                    self.hit_pub.publish(String(data=json.dumps({
-                        'pitch_id': self.pitch.pitch_id, 'release_ns': self.release_ns,
-                        'stamp_ns': now_ns, 'bat_position': world.tolist()})))
+                    hit = {'pitch_id': self.pitch.pitch_id, 'release_ns': self.release_ns,
+                           'stamp_ns': now_ns, 'bat_position': world.tolist()}
+                    # Only a strike velocity you set is used as the ball's exit velocity;
+                    # with the default, baseball_sim keeps its original rebound.
+                    if not np.allclose(self.strike_velocity, self.default_strike_velocity):
+                        hit['strike_velocity'] = (self.motion['rotation'] @ self.strike_velocity).tolist()
+                    self.hit_pub.publish(String(data=json.dumps(hit)))
                     self.get_logger().info(f'HIT: ball-to-bat distance={1000 * distance:.2f} mm')
                 else:
                     self.get_logger().info(f'MISS: ball-to-bat distance={1000 * distance:.2f} mm')

@@ -161,7 +161,10 @@ class BaseballSim(Node):
         position, incoming = self.segment.state(elapsed)
         if np.linalg.norm(position - event['bat_position']) > self.config['ball_diameter'] / 2 + .025:
             return
-        if self.config['contact_time_s'] > 0:
+        if 'strike_velocity' in event:
+            # You set strike_velocity on the swing node: the ball leaves with it (world frame).
+            outgoing = np.array(event['strike_velocity'], dtype=float)
+        elif self.config['contact_time_s'] > 0:
             outgoing = self.config['exit_velocity'].copy()
         else:
             direction = -incoming[:2]

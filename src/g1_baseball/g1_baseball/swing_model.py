@@ -79,7 +79,9 @@ class SwingModel(TrajectoryNode):
                     p, R, J, _, _, _ = self.both_fkin(qa)
                     miss_distance = float(np.linalg.norm(p - target))
                     velocity_error = float(np.linalg.norm(J[:3] @ qdot - self.strike_velocity))
-                    verified_hit = (miss_distance <= self.contact_position_tolerance and velocity_error <= self.contact_velocity_tolerance)
+                    # Velocity check scales with the requested strike speed: 0.02 m/s floor or 10%, whichever is larger.
+                    velocity_tolerance = max(self.contact_velocity_tolerance, .10 * float(np.linalg.norm(self.strike_velocity)))
+                    verified_hit = (miss_distance <= self.contact_position_tolerance and velocity_error <= velocity_tolerance)
                     if require_hit and not verified_hit:
                         return None
                     
